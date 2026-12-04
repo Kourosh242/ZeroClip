@@ -1,0 +1,12 @@
+name: Feature Request
+description: Suggest a new feature for ZeroClip
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Feature Description / توضیحات قابلیت
+      placeholder: Describe your idea...
+    validations:
+      required: true
