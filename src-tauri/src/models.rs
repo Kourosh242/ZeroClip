@@ -27,7 +27,7 @@ impl ContentCategory {
         }
     }
 
-    pub fn from_str(s: &str) -> Self {
+    pub fn parse_category(s: &str) -> Self {
         match s {
             "code" => ContentCategory::Code,
             "link" => ContentCategory::Link,

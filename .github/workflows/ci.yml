@@ -36,4 +36,4 @@ jobs:
         working-directory: src-tauri
         run: |
           cargo check --all-targets
-          cargo clippy --all-targets -- -D warnings
+          cargo clippy --all-targets

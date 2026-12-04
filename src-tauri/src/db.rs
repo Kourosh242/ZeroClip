@@ -135,7 +135,7 @@ impl Database {
                     id: row.get(0)?,
                     content,
                     content_hash: row.get(2)?,
-                    category: ContentCategory::from_str(&cat_str),
+                    category: ContentCategory::parse_category(&cat_str),
                     is_pinned: row.get::<_, i64>(4)? != 0,
                     metadata: row.get(5)?,
                     expires_at: row.get(6)?,
