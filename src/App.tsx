@@ -182,7 +182,7 @@ export default function App() {
           <span>Esc {t("shortcuts.close")}</span>
         </div>
         <span className="font-mono text-[10px] text-emerald-500/80">
-          ZeroClip v1.1.0
+          ZeroClip v1.2.0
         </span>
       </div>
 

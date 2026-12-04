@@ -10,24 +10,14 @@ use arboard::Clipboard;
 use crypto::sha256_hex;
 use db::Database;
 use models::{AppSettings, ClipboardItem};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, Manager, State, WindowEvent,
+    AppHandle, Emitter, Manager, State,
 };
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
-
-static LAST_SHOW_TIMESTAMP_MS: AtomicU64 = AtomicU64::new(0);
-
-fn current_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
 
 pub struct AppState {
     pub db: Arc<Database>,
@@ -37,7 +27,6 @@ pub struct AppState {
 
 fn show_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
-        LAST_SHOW_TIMESTAMP_MS.store(current_epoch_ms(), Ordering::Relaxed);
         let _ = win.unminimize();
         let _ = win.center();
         let _ = win.show();
@@ -271,17 +260,6 @@ pub fn run() {
                 })
                 .build(),
         )
-        .on_window_event(|window, event| {
-            if let WindowEvent::Focused(false) = event {
-                let elapsed = current_epoch_ms().saturating_sub(
-                    LAST_SHOW_TIMESTAMP_MS.load(Ordering::Relaxed),
-                );
-                if elapsed < 600 {
-                    return;
-                }
-                let _ = window.hide();
-            }
-        })
         .setup(|app| {
             let app_data_dir = app
                 .path()

@@ -1,10 +1,10 @@
 <div align="center">
   <img src="./app-icon.svg" alt="ZeroClip Logo" width="110" height="110" />
-  <h1>⚡ ZeroClip (v1.1.0)</h1>
+  <h1>⚡ ZeroClip (v1.2.0)</h1>
   <p><strong>Ultra-fast, zero-bloat, AES-256 encrypted Clipboard Manager for Windows 10 & 11</strong></p>
 
   <p>
-    <img src="https://img.shields.io/badge/Version-1.1.0-10B981?style=flat-square" alt="Version" />
+    <img src="https://img.shields.io/badge/Version-1.2.0-10B981?style=flat-square" alt="Version" />
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20(x64%20%26%20x86)-06B6D4?style=flat-square" alt="Platform" />
     <img src="https://img.shields.io/badge/Built%20with-Rust%20%26%20Tauri%20v2-orange?style=flat-square" alt="Tauri" />
     <img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="License" />
@@ -31,15 +31,14 @@ Unlike Electron-based clipboard managers that consume 150–300 MB of RAM, **Zer
 
 ## 📥 Download & Install
 Download the latest Windows installer (x64 & x86) from [Releases](https://github.com/Kourosh242/ZeroClip/releases/latest):
-- `ZeroClip_1.1.0_x64-setup.exe` (Windows 10/11 64-bit)
-- `ZeroClip_1.1.0_x86-setup.exe` (Windows 10/11 32-bit)
+- `ZeroClip_1.2.0_x64-setup.exe` (Windows 10/11 64-bit)
+- `ZeroClip_1.2.0_x86-setup.exe` (Windows 10/11 32-bit)
 
-## 🆕 What's New in v1.1.0
-- Added Close (`✕`) and Minimize (`─`) window buttons in the frameless header.
-- Smart GitHub Tag + Architecture-Aware Updater (`x64` / `x86`) with live download progress bar.
-- Fixed `Alt+V` global shortcut (`ShortcutState::Pressed` filter) and System Tray click-to-toggle (`MouseButtonState::Up` + 600ms focus grace period).
-- Full Light Mode theme support across Settings and all UI modals.
-- In-place Magic Wand transformations without closing the window or creating duplicate clipboard items.
+## 🚀 What's New in v1.2.0
+- **SemVer Smart Updater:** Queries all GitHub releases, strictly checks `remote > current`, detects `x64`/`x86` architecture, validates PE magic bytes (`MZ`), and launches the installer cleanly without UAC `Error 740`.
+- **Rock-Solid Window Stability:** Removed `WindowEvent::Focused(false)` auto-hide and replaced native `window.confirm()` with an in-app React confirmation modal for Panic Wipe (`🔥`) and Magic Wand (`Tab`).
+- **Streamlined Header Controls:** Removed redundant Minimize (`─`) button, keeping only Close (`✕`) to System Tray.
+- **NSIS Installer Directory Selection:** Enabled `currentUser` install mode so users can freely choose their installation folder/drive.
 
 ## ⌨️ Keyboard Shortcuts
 | Shortcut | Action |
