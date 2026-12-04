@@ -219,7 +219,7 @@ export function SettingsModal() {
             <div className="flex items-center justify-between rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/60 p-3">
               <div>
                 <p className="font-semibold text-zinc-900 dark:text-zinc-200">
-                  ZeroClip v1.1.0
+                  ZeroClip v1.2.0
                 </p>
                 <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
                   github.com/Kourosh242/ZeroClip

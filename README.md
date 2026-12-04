@@ -1,10 +1,10 @@
 <div align="center">
   <img src="./app-icon.svg" alt="ZeroClip Logo" width="110" height="110" />
-  <h1>⚡ ZeroClip (v1.1.0)</h1>
+  <h1>⚡ ZeroClip (v1.2.0)</h1>
   <p><strong>مدیریت کلیپ‌بورد فوق‌سریع، بدون مصرف رم اضافه و رمزنگاری‌شده با AES-256 برای ویندوز ۱۰ و ۱۱</strong></p>
 
   <p>
-    <img src="https://img.shields.io/badge/Version-1.1.0-10B981?style=flat-square" alt="Version" />
+    <img src="https://img.shields.io/badge/Version-1.2.0-10B981?style=flat-square" alt="Version" />
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20(x64%20%26%20x86)-06B6D4?style=flat-square" alt="Platform" />
     <img src="https://img.shields.io/badge/Built%20with-Rust%20%26%20Tauri%20v2-orange?style=flat-square" alt="Tauri" />
     <img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="License" />
@@ -38,15 +38,14 @@
 
 ## 📥 دانلود و نصب
 آخرین نسخه نصب‌کننده ویندوز (۶۴ بیتی و ۳۲ بیتی) را از بخش [Releases](https://github.com/Kourosh242/ZeroClip/releases/latest) دانلود کنید:
-- `ZeroClip_1.1.0_x64-setup.exe` (ویندوز ۱۰/۱۱ ۶۴ بیتی)
-- `ZeroClip_1.1.0_x86-setup.exe` (ویندوز ۱۰/۱۱ ۳۲ بیتی)
+- `ZeroClip_1.2.0_x64-setup.exe` (ویندوز ۱۰/۱۱ ۶۴ بیتی)
+- `ZeroClip_1.2.0_x86-setup.exe` (ویندوز ۱۰/۱۱ ۳۲ بیتی)
 
-## 🆕 تغییرات نسخه ۱.۱.۰
-- اضافه شدن دکمه بستن (`✕`) و کوچک کردن پنجره (`─`) در هدر برنامه.
-- سیستم بروزرسانی هوشمند جدید (بررسی خودکار آخرین تگ گیت‌هاب + تشخیص خودکار ویندوز ۶۴ بیتی و ۳۲ بیتی).
-- رفع کامل مشکل کلید میانبر `Alt+V` و آیکون سینی سیستم (System Tray).
-- بازطراحی کامل تم روشن (Light Mode) در بخش تنظیمات و کل برنامه.
-- ارتقای «مداد جادویی» (اعمال آنی تغییرات فارسی و اعداد درجا بدون بسته شدن برنامه یا ساخت آیتم تکراری).
+## 🚀 تغییرات و بهبودهای نسخه ۱.۲.۰
+- **موتور بروزرسانی هوشمند SemVer:** بررسی تمام نسخه‌های گیت‌هاب، مقایسه دقیق `remote > current` (جلوگیری از دانلود نسخه‌های قدیمی‌تر)، تشخیص خودکار معماری (`x64` / `x86`) و اجرای امن نصاب بدون خطای UAC (`Error 740`).
+- **رفع کامل باگ‌های بسته شدن ناگهانی پنجره:** حذف کامل رفتار `Focused(false)` و جایگزینی `window.confirm` با دیالوگ درون‌برنامه‌ای برای دکمه آتش (`🔥`) و مداد جادویی (`Tab`).
+- **ساده‌سازی کنترل‌های هدر:** حذف دکمه اضافی کوچک‌سازی (`─`) و نگهداری دکمه بستن (`✕`) به سینی سیستم.
+- **نصب‌کننده ویندوز (NSIS):** فعال‌سازی صفحه انتخاب مسیر نصب (`Browse...`) در کنار پشتیبانی دوزبانه فارسی و انگلیسی.
 
 ## ⌨️ کلیدهای میانبر
 | کلید میانبر | عملکرد |
