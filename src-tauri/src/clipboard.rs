@@ -8,7 +8,7 @@ use chrono::Utc;
 use image::{ImageBuffer, Rgba};
 use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 
@@ -53,6 +53,7 @@ pub fn start_clipboard_listener(
     app: AppHandle,
     db: Arc<Database>,
     incognito: Arc<AtomicBool>,
+    last_internal_hash: Arc<Mutex<String>>,
 ) {
     std::thread::spawn(move || {
         let mut clipboard = match Clipboard::new() {
@@ -84,6 +85,14 @@ pub fn start_clipboard_listener(
                     continue;
                 }
                 let hash = sha256_hex(&text);
+                {
+                    let mut internal = last_internal_hash.lock().unwrap_or_else(|e| e.into_inner());
+                    if *internal == hash {
+                        last_hash = hash.clone();
+                        *internal = String::new();
+                        continue;
+                    }
+                }
                 if hash != last_hash {
                     last_hash = hash.clone();
                     let (category, metadata) = classify_text(&text);

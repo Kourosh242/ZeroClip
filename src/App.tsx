@@ -22,6 +22,7 @@ export default function App() {
     isSettingsOpen,
     isActionsOpen,
     setActionsOpen,
+    toastMessage,
     fetchItems,
     fetchSettings,
     pasteItem,
@@ -36,6 +37,7 @@ export default function App() {
 
     let unlistenClip: (() => void) | undefined;
     let unlistenIncog: (() => void) | undefined;
+    let unlistenShown: (() => void) | undefined;
 
     listen("clipboard-updated", () => {
       fetchItems();
@@ -45,9 +47,16 @@ export default function App() {
       fetchSettings();
     }).then((fn) => (unlistenIncog = fn));
 
+    listen("window-shown", () => {
+      setTimeout(() => {
+        document.getElementById("zeroclip-search-input")?.focus();
+      }, 30);
+    }).then((fn) => (unlistenShown = fn));
+
     return () => {
       unlistenClip?.();
       unlistenIncog?.();
+      unlistenShown?.();
     };
   }, [fetchItems, fetchSettings]);
 
@@ -173,9 +182,15 @@ export default function App() {
           <span>Esc {t("shortcuts.close")}</span>
         </div>
         <span className="font-mono text-[10px] text-emerald-500/80">
-          ZeroClip v1.0.0
+          ZeroClip v1.1.0
         </span>
       </div>
+
+      {toastMessage && (
+        <div className="fixed bottom-12 left-1/2 -translate-x-1/2 z-50 rounded-full bg-emerald-500 px-4 py-1.5 text-xs font-semibold text-zinc-950 shadow-lg">
+          {toastMessage}
+        </div>
+      )}
 
       {isActionsOpen && selectedItem && (
         <QuickActionsMenu

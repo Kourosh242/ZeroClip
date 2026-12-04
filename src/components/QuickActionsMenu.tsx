@@ -1,3 +1,4 @@
+import React from "react";
 import { X, Wand2, Code2, CreditCard } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { BankInfo, ClipboardItem } from "../types";
@@ -10,7 +11,7 @@ interface Props {
 
 export function QuickActionsMenu({ item, onClose }: Props) {
   const { t } = useTranslation();
-  const { pasteItem, transformText } = useClipStore();
+  const { pasteItem, transformItemInPlace } = useClipStore();
 
   let bankInfo: BankInfo | null = null;
   if (item.category === "bank_card" && item.metadata) {
@@ -19,10 +20,11 @@ export function QuickActionsMenu({ item, onClose }: Props) {
     } catch {}
   }
 
-  const runTransform = async (action: string) => {
+  const runTransform = async (e: React.MouseEvent, action: string) => {
+    e.preventDefault();
+    e.stopPropagation();
     try {
-      const result = await transformText(item.content, action);
-      await pasteItem(result, true);
+      await transformItemInPlace(item.id, action);
       onClose();
     } catch (err) {
       alert(String(err));
@@ -31,21 +33,27 @@ export function QuickActionsMenu({ item, onClose }: Props) {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4"
-      onClick={onClose}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 dark:bg-black/60 backdrop-blur-sm p-4"
+      onClick={(e) => {
+        e.stopPropagation();
+        onClose();
+      }}
     >
       <div
-        className="w-full max-w-md rounded-2xl border border-zinc-800 bg-[#09090B] p-4 shadow-2xl"
+        className="w-full max-w-md rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#09090B] p-4 shadow-2xl text-zinc-900 dark:text-zinc-100"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="mb-3 flex items-center justify-between border-b border-zinc-800 pb-2">
-          <div className="flex items-center gap-2 text-sm font-semibold text-emerald-400">
+        <div className="mb-3 flex items-center justify-between border-b border-zinc-200 dark:border-zinc-800 pb-2">
+          <div className="flex items-center gap-2 text-sm font-semibold text-emerald-600 dark:text-emerald-400">
             <Wand2 className="h-4 w-4" />
             <span>{t("actions.title")}</span>
           </div>
           <button
-            onClick={onClose}
-            className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+            onClick={(e) => {
+              e.stopPropagation();
+              onClose();
+            }}
+            className="rounded-lg p-1 text-zinc-500 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100"
           >
             <X className="h-4 w-4" />
           </button>
@@ -55,97 +63,99 @@ export function QuickActionsMenu({ item, onClose }: Props) {
           {bankInfo && (
             <>
               <button
-                onClick={() => {
+                onClick={(e) => {
+                  e.stopPropagation();
                   pasteItem(bankInfo!.raw_card, true);
                   onClose();
                 }}
-                className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-start text-xs text-zinc-200 hover:bg-emerald-500/15 hover:text-emerald-300"
+                className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-start text-xs text-zinc-800 dark:text-zinc-200 hover:bg-emerald-500/15 hover:text-emerald-600 dark:hover:text-emerald-300"
               >
-                <CreditCard className="h-3.5 w-3.5 text-emerald-400" />
+                <CreditCard className="h-3.5 w-3.5 text-emerald-500 dark:text-emerald-400" />
                 <span>{t("actions.pasteRawCard")}</span>
               </button>
               <button
-                onClick={() => {
+                onClick={(e) => {
+                  e.stopPropagation();
                   pasteItem(bankInfo!.formatted_card, true);
                   onClose();
                 }}
-                className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-start text-xs text-zinc-200 hover:bg-emerald-500/15 hover:text-emerald-300"
+                className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-start text-xs text-zinc-800 dark:text-zinc-200 hover:bg-emerald-500/15 hover:text-emerald-600 dark:hover:text-emerald-300"
               >
-                <CreditCard className="h-3.5 w-3.5 text-cyan-400" />
+                <CreditCard className="h-3.5 w-3.5 text-cyan-500 dark:text-cyan-400" />
                 <span>{t("actions.pasteFormattedCard")}</span>
               </button>
             </>
           )}
 
           <button
-            onClick={() => runTransform("to_en_digits")}
-            className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-start text-xs text-zinc-200 hover:bg-zinc-800"
+            onClick={(e) => runTransform(e, "digits_to_en")}
+            className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-start text-xs text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800"
           >
             <span>{t("actions.toEnDigits")}</span>
           </button>
           <button
-            onClick={() => runTransform("to_fa_digits")}
-            className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-start text-xs text-zinc-200 hover:bg-zinc-800"
+            onClick={(e) => runTransform(e, "digits_to_fa")}
+            className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-start text-xs text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800"
           >
             <span>{t("actions.toFaDigits")}</span>
           </button>
           <button
-            onClick={() => runTransform("fix_persian")}
-            className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-start text-xs text-zinc-200 hover:bg-zinc-800"
+            onClick={(e) => runTransform(e, "persian_clean")}
+            className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-start text-xs text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800"
           >
             <span>{t("actions.fixPersian")}</span>
           </button>
           <button
-            onClick={() => runTransform("fix_keyboard")}
-            className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-start text-xs text-zinc-200 hover:bg-zinc-800"
+            onClick={(e) => runTransform(e, "fix_keyboard_layout")}
+            className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-start text-xs text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800"
           >
             <span>{t("actions.fixKeyboard")}</span>
           </button>
 
-          <div className="my-2 border-t border-zinc-800" />
+          <div className="my-2 border-t border-zinc-200 dark:border-zinc-800" />
 
           <button
-            onClick={() => runTransform("json_prettify")}
-            className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-start text-xs text-zinc-200 hover:bg-zinc-800"
+            onClick={(e) => runTransform(e, "json_prettify")}
+            className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-start text-xs text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800"
           >
-            <Code2 className="h-3.5 w-3.5 text-cyan-400" />
+            <Code2 className="h-3.5 w-3.5 text-cyan-500 dark:text-cyan-400" />
             <span>{t("actions.jsonPrettify")}</span>
           </button>
           <button
-            onClick={() => runTransform("json_minify")}
-            className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-start text-xs text-zinc-200 hover:bg-zinc-800"
+            onClick={(e) => runTransform(e, "json_minify")}
+            className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-start text-xs text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800"
           >
-            <Code2 className="h-3.5 w-3.5 text-cyan-400" />
+            <Code2 className="h-3.5 w-3.5 text-cyan-500 dark:text-cyan-400" />
             <span>{t("actions.jsonMinify")}</span>
           </button>
           <button
-            onClick={() => runTransform("jwt_decode")}
-            className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-start text-xs text-zinc-200 hover:bg-zinc-800"
+            onClick={(e) => runTransform(e, "jwt_decode")}
+            className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-start text-xs text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800"
           >
-            <Code2 className="h-3.5 w-3.5 text-amber-400" />
+            <Code2 className="h-3.5 w-3.5 text-amber-500 dark:text-amber-400" />
             <span>{t("actions.jwtDecode")}</span>
           </button>
           <button
-            onClick={() => runTransform("base64_encode")}
-            className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-start text-xs text-zinc-200 hover:bg-zinc-800"
+            onClick={(e) => runTransform(e, "base64_encode")}
+            className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-start text-xs text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800"
           >
             <span>{t("actions.base64Encode")}</span>
           </button>
           <button
-            onClick={() => runTransform("base64_decode")}
-            className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-start text-xs text-zinc-200 hover:bg-zinc-800"
+            onClick={(e) => runTransform(e, "base64_decode")}
+            className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-start text-xs text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800"
           >
             <span>{t("actions.base64Decode")}</span>
           </button>
           <button
-            onClick={() => runTransform("sha256")}
-            className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-start text-xs text-zinc-200 hover:bg-zinc-800"
+            onClick={(e) => runTransform(e, "sha256")}
+            className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-start text-xs text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800"
           >
             <span>{t("actions.sha256")}</span>
           </button>
           <button
-            onClick={() => runTransform("md5")}
-            className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-start text-xs text-zinc-200 hover:bg-zinc-800"
+            onClick={(e) => runTransform(e, "md5")}
+            className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-start text-xs text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800"
           >
             <span>{t("actions.md5")}</span>
           </button>
