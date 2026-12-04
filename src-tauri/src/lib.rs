@@ -4,22 +4,46 @@ pub mod crypto;
 pub mod db;
 pub mod models;
 pub mod persian;
+pub mod updater;
 
 use arboard::Clipboard;
+use crypto::sha256_hex;
 use db::Database;
 use models::{AppSettings, ClipboardItem};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{
     menu::{Menu, MenuItem},
-    tray::{MouseButton, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, Manager, State,
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    AppHandle, Emitter, Manager, State, WindowEvent,
 };
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+
+static LAST_SHOW_TIMESTAMP_MS: AtomicU64 = AtomicU64::new(0);
+
+fn current_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 pub struct AppState {
     pub db: Arc<Database>,
     pub incognito: Arc<AtomicBool>,
+    pub last_internal_hash: Arc<Mutex<String>>,
+}
+
+fn show_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        LAST_SHOW_TIMESTAMP_MS.store(current_epoch_ms(), Ordering::Relaxed);
+        let _ = win.unminimize();
+        let _ = win.center();
+        let _ = win.show();
+        let _ = win.set_focus();
+        let _ = app.emit("window-shown", ());
+    }
 }
 
 fn toggle_spotlight_window(app: &AppHandle) {
@@ -27,9 +51,7 @@ fn toggle_spotlight_window(app: &AppHandle) {
         if win.is_visible().unwrap_or(false) {
             let _ = win.hide();
         } else {
-            let _ = win.center();
-            let _ = win.show();
-            let _ = win.set_focus();
+            show_main_window(app);
         }
     }
 }
@@ -103,7 +125,21 @@ fn panic_wipe(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> 
 }
 
 #[tauri::command]
-fn paste_item(app: AppHandle, content: String, auto_paste: Option<bool>) -> Result<(), String> {
+fn paste_item(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    content: String,
+    auto_paste: Option<bool>,
+) -> Result<(), String> {
+    let hash = sha256_hex(&content);
+    {
+        let mut internal = state
+            .last_internal_hash
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *internal = hash;
+    }
+
     let mut cb = Clipboard::new().map_err(|e| e.to_string())?;
     cb.set_text(content).map_err(|e| e.to_string())?;
 
@@ -127,6 +163,13 @@ fn hide_window(app: AppHandle) {
 }
 
 #[tauri::command]
+fn close_main_window(app: AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.hide();
+    }
+}
+
+#[tauri::command]
 fn get_settings(state: State<'_, AppState>) -> AppSettings {
     state.db.get_settings()
 }
@@ -134,6 +177,14 @@ fn get_settings(state: State<'_, AppState>) -> AppSettings {
 #[tauri::command]
 fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> Result<(), String> {
     state.db.save_settings(&settings)
+}
+
+#[tauri::command]
+fn update_shortcut(app: AppHandle, old_shortcut: String, new_shortcut: String) -> Result<(), String> {
+    let gs = app.global_shortcut();
+    let _ = gs.unregister(old_shortcut.as_str());
+    gs.register(new_shortcut.as_str())
+        .map_err(|e| format!("Failed to register shortcut '{}': {}", new_shortcut, e))
 }
 
 #[tauri::command]
@@ -152,10 +203,10 @@ fn get_incognito(state: State<'_, AppState>) -> bool {
 #[tauri::command]
 fn transform_text(text: String, action: String) -> Result<String, String> {
     match action.as_str() {
-        "to_en_digits" => Ok(persian::to_english_digits(&text)),
-        "to_fa_digits" => Ok(persian::to_persian_digits(&text)),
-        "fix_persian" => Ok(persian::fix_persian_text(&text)),
-        "fix_keyboard" => Ok(persian::fix_keyboard_layout(&text)),
+        "to_en_digits" | "digits_to_en" => Ok(persian::to_english_digits(&text)),
+        "to_fa_digits" | "digits_to_fa" => Ok(persian::to_persian_digits(&text)),
+        "fix_persian" | "persian_clean" => Ok(persian::fix_persian_text(&text)),
+        "fix_keyboard" | "fix_keyboard_layout" => Ok(persian::fix_keyboard_layout(&text)),
         "json_prettify" => persian::json_prettify(&text),
         "json_minify" => persian::json_minify(&text),
         "jwt_decode" => persian::decode_jwt(&text),
@@ -167,14 +218,41 @@ fn transform_text(text: String, action: String) -> Result<String, String> {
     }
 }
 
+#[tauri::command]
+fn transform_clipboard_item(
+    id: i64,
+    action: String,
+    state: State<'_, AppState>,
+) -> Result<ClipboardItem, String> {
+    let item = state.db.get_item_by_id(id)?;
+    let transformed = transform_text(item.content, action)?;
+    let new_hash = sha256_hex(&transformed);
+
+    // Guard clipboard listener so it never creates a duplicate row
+    {
+        let mut internal = state
+            .last_internal_hash
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *internal = new_hash.clone();
+    }
+
+    let updated = state
+        .db
+        .update_item_in_place(id, &transformed, &new_hash)?;
+
+    if let Ok(mut cb) = Clipboard::new() {
+        let _ = cb.set_text(transformed);
+    }
+
+    Ok(updated)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(win) = app.get_webview_window("main") {
-                let _ = win.show();
-                let _ = win.set_focus();
-            }
+            show_main_window(app);
         }))
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
@@ -187,19 +265,31 @@ pub fn run() {
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, _shortcut, event| {
-                    if event.state == ShortcutState::Pressed {
+                    if event.state() == ShortcutState::Pressed {
                         toggle_spotlight_window(app);
                     }
                 })
                 .build(),
         )
+        .on_window_event(|window, event| {
+            if let WindowEvent::Focused(false) = event {
+                let elapsed = current_epoch_ms().saturating_sub(
+                    LAST_SHOW_TIMESTAMP_MS.load(Ordering::Relaxed),
+                );
+                if elapsed < 600 {
+                    return;
+                }
+                let _ = window.hide();
+            }
+        })
         .setup(|app| {
             let app_data_dir = app
                 .path()
                 .app_data_dir()
-                .expect("Failed to resolve app_data_dir");
-            let db = Arc::new(Database::init(app_data_dir).expect("Failed to initialize DB"));
+                .map_err(|e| format!("Failed to resolve app_data_dir: {}", e))?;
+            let db = Arc::new(Database::init(app_data_dir)?);
             let incognito = Arc::new(AtomicBool::new(false));
+            let last_internal_hash = Arc::new(Mutex::new(String::new()));
 
             // Register default global shortcut (Alt+V)
             let settings = db.get_settings();
@@ -215,42 +305,50 @@ pub fn run() {
             let db_tray = Arc::clone(&db);
             let incog_tray = Arc::clone(&incognito);
 
-            TrayIconBuilder::new()
-                .icon(app.default_window_icon().unwrap().clone())
-                .menu(&menu)
-                .on_menu_event(move |app, event| match event.id.as_ref() {
-                    "show" => toggle_spotlight_window(app),
-                    "incognito" => {
-                        let prev = incog_tray.fetch_xor(true, Ordering::Relaxed);
-                        let _ = app.emit("incognito-changed", !prev);
-                    }
-                    "clear" => {
-                        let _ = db_tray.clear_all();
-                        let _ = app.emit("clipboard-updated", ());
-                    }
-                    "quit" => {
-                        app.exit(0);
-                    }
-                    _ => {}
-                })
-                .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        ..
-                    } = event
-                    {
-                        toggle_spotlight_window(tray.app_handle());
-                    }
-                })
-                .build(app)?;
+            if let Some(tray_icon) = app.default_window_icon() {
+                TrayIconBuilder::new()
+                    .icon(tray_icon.clone())
+                    .menu(&menu)
+                    .on_menu_event(move |app, event| match event.id.as_ref() {
+                        "show" => show_main_window(app),
+                        "incognito" => {
+                            let prev = incog_tray.fetch_xor(true, Ordering::Relaxed);
+                            let _ = app.emit("incognito-changed", !prev);
+                        }
+                        "clear" => {
+                            let _ = db_tray.clear_all();
+                            let _ = app.emit("clipboard-updated", ());
+                        }
+                        "quit" => {
+                            app.exit(0);
+                        }
+                        _ => {}
+                    })
+                    .on_tray_icon_event(|tray, event| {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = event
+                        {
+                            toggle_spotlight_window(tray.app_handle());
+                        }
+                    })
+                    .build(app)?;
+            }
 
             clipboard::start_clipboard_listener(
                 app.handle().clone(),
                 Arc::clone(&db),
                 Arc::clone(&incognito),
+                Arc::clone(&last_internal_hash),
             );
 
-            app.manage(AppState { db, incognito });
+            app.manage(AppState {
+                db,
+                incognito,
+                last_internal_hash,
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -261,11 +359,16 @@ pub fn run() {
             panic_wipe,
             paste_item,
             hide_window,
+            close_main_window,
             get_settings,
             save_settings,
+            update_shortcut,
             toggle_incognito,
             get_incognito,
-            transform_text
+            transform_text,
+            transform_clipboard_item,
+            updater::check_for_updates_smart,
+            updater::download_and_install_update
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

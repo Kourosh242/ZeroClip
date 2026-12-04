@@ -12,12 +12,14 @@ interface ClipState {
   settings: AppSettings;
   isSettingsOpen: boolean;
   isActionsOpen: boolean;
+  toastMessage: string | null;
 
   setSearchQuery: (q: string) => void;
   setActiveFilter: (f: FilterCategory) => void;
   setSelectedIndex: (idx: number) => void;
   setSettingsOpen: (open: boolean) => void;
   setActionsOpen: (open: boolean) => void;
+  showToast: (msg: string) => void;
 
   fetchItems: () => Promise<void>;
   fetchSettings: () => Promise<void>;
@@ -27,7 +29,7 @@ interface ClipState {
   panicWipe: () => Promise<void>;
   pasteItem: (content: string, autoPaste?: boolean) => Promise<void>;
   toggleIncognito: () => Promise<void>;
-  transformText: (text: string, action: string) => Promise<string>;
+  transformItemInPlace: (id: number, action: string) => Promise<void>;
   hideWindow: () => Promise<void>;
 }
 
@@ -42,6 +44,14 @@ const DEFAULT_SETTINGS: AppSettings = {
   excluded_apps: ["KeePass.exe", "1Password.exe", "Bitwarden.exe"],
 };
 
+function applyThemeAndDirection(settings: AppSettings) {
+  i18n.changeLanguage(settings.language);
+  document.documentElement.dir = settings.language === "fa" ? "rtl" : "ltr";
+  const isDark = settings.theme === "dark";
+  document.documentElement.classList.toggle("dark", isDark);
+  document.documentElement.style.colorScheme = isDark ? "dark" : "light";
+}
+
 export const useClipStore = create<ClipState>((set, get) => ({
   items: [],
   searchQuery: "",
@@ -51,44 +61,50 @@ export const useClipStore = create<ClipState>((set, get) => ({
   settings: DEFAULT_SETTINGS,
   isSettingsOpen: false,
   isActionsOpen: false,
+  toastMessage: null,
 
   setSearchQuery: (searchQuery) => set({ searchQuery, selectedIndex: 0 }),
   setActiveFilter: (activeFilter) => set({ activeFilter, selectedIndex: 0 }),
   setSelectedIndex: (selectedIndex) => set({ selectedIndex }),
   setSettingsOpen: (isSettingsOpen) => set({ isSettingsOpen }),
   setActionsOpen: (isActionsOpen) => set({ isActionsOpen }),
+  showToast: (msg) => {
+    set({ toastMessage: msg });
+    setTimeout(() => {
+      if (get().toastMessage === msg) {
+        set({ toastMessage: null });
+      }
+    }, 2500);
+  },
 
   fetchItems: async () => {
     try {
       const items = await invoke<ClipboardItem[]>("get_items", { limit: 200 });
       set({ items });
-    } catch {
-      // Fallback when running outside Tauri
-    }
+    } catch {}
   },
 
   fetchSettings: async () => {
     try {
       const settings = await invoke<AppSettings>("get_settings");
       const incognito = await invoke<boolean>("get_incognito");
-      i18n.changeLanguage(settings.language);
-      document.documentElement.dir = settings.language === "fa" ? "rtl" : "ltr";
-      document.documentElement.classList.toggle("dark", settings.theme === "dark");
+      applyThemeAndDirection(settings);
       set({ settings, incognito });
-    } catch {
-      // Fallback
-    }
+    } catch {}
   },
 
   saveSettings: async (settings) => {
+    const oldShortcut = get().settings.shortcut;
     try {
       await invoke("save_settings", { settings });
-    } catch {
-      // Fallback
-    }
-    i18n.changeLanguage(settings.language);
-    document.documentElement.dir = settings.language === "fa" ? "rtl" : "ltr";
-    document.documentElement.classList.toggle("dark", settings.theme === "dark");
+      if (oldShortcut !== settings.shortcut) {
+        await invoke("update_shortcut", {
+          oldShortcut,
+          newShortcut: settings.shortcut,
+        });
+      }
+    } catch {}
+    applyThemeAndDirection(settings);
     set({ settings });
   },
 
@@ -130,13 +146,24 @@ export const useClipStore = create<ClipState>((set, get) => ({
     }
   },
 
-  transformText: async (text, action) => {
-    return await invoke<string>("transform_text", { text, action });
+  transformItemInPlace: async (id, action) => {
+    const updated = await invoke<ClipboardItem>("transform_clipboard_item", {
+      id,
+      action,
+    });
+    set((state) => ({
+      items: state.items.map((it) => (it.id === id ? updated : it)),
+    }));
+    const msg =
+      get().settings.language === "fa"
+        ? "تغییرات اعمال و کپی شد! ✨"
+        : "Transformed & copied to clipboard! ✨";
+    get().showToast(msg);
   },
 
   hideWindow: async () => {
     try {
-      await invoke("hide_window");
+      await invoke("close_main_window");
     } catch {}
   },
 }));

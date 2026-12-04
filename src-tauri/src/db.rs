@@ -105,7 +105,7 @@ impl Database {
 
     pub fn get_items(&self, limit: i64) -> Result<Vec<ClipboardItem>, String> {
         let now = Utc::now().timestamp();
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
 
         // Clean up expired OTP/passwords first
         conn.execute(
@@ -154,8 +154,55 @@ impl Database {
         Ok(items)
     }
 
+    pub fn get_item_by_id(&self, id: i64) -> Result<ClipboardItem, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(
+            "SELECT id, encrypted_content, content_hash, category, is_pinned, metadata, expires_at, created_at, updated_at
+             FROM clipboard_items WHERE id = ?1",
+            params![id],
+            |row| {
+                let encrypted: String = row.get(1)?;
+                let content = self
+                    .crypto
+                    .decrypt(&encrypted)
+                    .unwrap_or_else(|_| "[Decryption Error]".to_string());
+                let cat_str: String = row.get(3)?;
+                Ok(ClipboardItem {
+                    id: row.get(0)?,
+                    content,
+                    content_hash: row.get(2)?,
+                    category: ContentCategory::parse_category(&cat_str),
+                    is_pinned: row.get::<_, i64>(4)? != 0,
+                    metadata: row.get(5)?,
+                    expires_at: row.get(6)?,
+                    created_at: row.get(7)?,
+                    updated_at: row.get(8)?,
+                })
+            },
+        )
+        .map_err(|e| format!("Item not found: {}", e))
+    }
+
+    pub fn update_item_in_place(
+        &self,
+        id: i64,
+        new_content: &str,
+        new_hash: &str,
+    ) -> Result<ClipboardItem, String> {
+        let now = Utc::now().timestamp();
+        let encrypted = self.crypto.encrypt(new_content)?;
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "UPDATE clipboard_items SET encrypted_content = ?1, content_hash = ?2, updated_at = ?3 WHERE id = ?4",
+            params![encrypted, new_hash, now, id],
+        )
+        .map_err(|e| format!("Failed to update item in-place: {}", e))?;
+        drop(conn);
+        self.get_item_by_id(id)
+    }
+
     pub fn toggle_pin(&self, id: i64) -> Result<bool, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             "UPDATE clipboard_items SET is_pinned = CASE WHEN is_pinned = 0 THEN 1 ELSE 0 END WHERE id = ?1",
             params![id],
@@ -173,14 +220,14 @@ impl Database {
     }
 
     pub fn delete_item(&self, id: i64) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute("DELETE FROM clipboard_items WHERE id = ?1", params![id])
             .map_err(|e| e.to_string())?;
         Ok(())
     }
 
     pub fn clear_all(&self) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute("DELETE FROM clipboard_items", [])
             .map_err(|e| e.to_string())?;
         Ok(())
@@ -204,7 +251,7 @@ impl Database {
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), String> {
         let json = serde_json::to_string(settings).map_err(|e| e.to_string())?;
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             "INSERT INTO settings (key, value) VALUES ('app_settings', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
