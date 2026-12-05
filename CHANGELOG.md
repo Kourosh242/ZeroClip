@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.3.0] - 2026-12-04
+### Fixed
+- **Global Shortcut (`Alt+V`):** Added dual-layer hotkey (Tauri plugin + Win32 `GetAsyncKeyState` fallback with 300ms debounce) and smart visibility/focus check with foreground pulse.
+- **Always-on-Top:** Set `alwaysOnTop: false` and `skipTaskbar: false` in `tauri.conf.json` so ZeroClip behaves like a standard Windows app.
+- **Updater Engine v2:** Added `/tags` fallback, 2-part SemVer parsing, `asset_ready` flag, and comprehensive unit tests.
+
 ## [1.2.0] - 2026-12-04
 ### Added
 - Strict SemVer comparison (`remote > current`) across all GitHub releases with unit tests (`cargo test`).

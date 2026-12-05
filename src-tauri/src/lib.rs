@@ -10,14 +10,24 @@ use arboard::Clipboard;
 use crypto::sha256_hex;
 use db::Database;
 use models::{AppSettings, ClipboardItem};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Emitter, Manager, State,
 };
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+
+static LAST_SHORTCUT_TRIGGER_MS: AtomicU64 = AtomicU64::new(0);
+
+fn current_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 pub struct AppState {
     pub db: Arc<Database>,
@@ -30,20 +40,63 @@ fn show_main_window(app: &AppHandle) {
         let _ = win.unminimize();
         let _ = win.center();
         let _ = win.show();
+        let _ = win.set_always_on_top(true);
+        let _ = win.set_focus();
+        let _ = win.set_always_on_top(false);
         let _ = win.set_focus();
         let _ = app.emit("window-shown", ());
     }
 }
 
 fn toggle_spotlight_window(app: &AppHandle) {
+    let now = current_epoch_ms();
+    let last = LAST_SHORTCUT_TRIGGER_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < 300 {
+        return;
+    }
+    LAST_SHORTCUT_TRIGGER_MS.store(now, Ordering::Relaxed);
+
     if let Some(win) = app.get_webview_window("main") {
-        if win.is_visible().unwrap_or(false) {
-            let _ = win.hide();
-        } else {
+        let is_visible = win.is_visible().unwrap_or(false);
+        let is_minimized = win.is_minimized().unwrap_or(false);
+        let is_focused = win.is_focused().unwrap_or(false);
+
+        if !is_visible || is_minimized || !is_focused {
             show_main_window(app);
+        } else {
+            let _ = win.hide();
         }
     }
 }
+
+#[cfg(windows)]
+fn start_win32_hotkey_fallback(app: AppHandle) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_SHIFT,
+    };
+
+    std::thread::spawn(move || {
+        let mut was_pressed = false;
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            unsafe {
+                let alt_down = (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0;
+                let v_down = (GetAsyncKeyState(0x56) as u16 & 0x8000) != 0;
+                let ctrl_down = (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0;
+                let shift_down = (GetAsyncKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0;
+
+                let is_pressed = alt_down && v_down && !ctrl_down && !shift_down;
+                if is_pressed && !was_pressed {
+                    toggle_spotlight_window(&app);
+                }
+                was_pressed = is_pressed;
+            }
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn start_win32_hotkey_fallback(_app: AppHandle) {}
 
 #[cfg(windows)]
 fn simulate_ctrl_v() {
@@ -269,9 +322,10 @@ pub fn run() {
             let incognito = Arc::new(AtomicBool::new(false));
             let last_internal_hash = Arc::new(Mutex::new(String::new()));
 
-            // Register default global shortcut (Alt+V)
+            // Register default global shortcut (Alt+V) + Win32 fallback
             let settings = db.get_settings();
             let _ = app.global_shortcut().register(settings.shortcut.as_str());
+            start_win32_hotkey_fallback(app.handle().clone());
 
             // Build System Tray
             let show_i = MenuItem::with_id(app, "show", "Show ZeroClip (Alt+V)", true, None::<&str>)?;
