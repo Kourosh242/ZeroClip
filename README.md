@@ -1,10 +1,10 @@
 <div align="center">
   <img src="./app-icon.svg" alt="ZeroClip Logo" width="110" height="110" />
-  <h1>⚡ ZeroClip (v1.2.0)</h1>
+  <h1>⚡ ZeroClip (v1.3.0)</h1>
   <p><strong>مدیریت کلیپ‌بورد فوق‌سریع، بدون مصرف رم اضافه و رمزنگاری‌شده با AES-256 برای ویندوز ۱۰ و ۱۱</strong></p>
 
   <p>
-    <img src="https://img.shields.io/badge/Version-1.2.0-10B981?style=flat-square" alt="Version" />
+    <img src="https://img.shields.io/badge/Version-1.3.0-10B981?style=flat-square" alt="Version" />
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20(x64%20%26%20x86)-06B6D4?style=flat-square" alt="Platform" />
     <img src="https://img.shields.io/badge/Built%20with-Rust%20%26%20Tauri%20v2-orange?style=flat-square" alt="Tauri" />
     <img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="License" />
@@ -38,8 +38,13 @@
 
 ## 📥 دانلود و نصب
 آخرین نسخه نصب‌کننده ویندوز (۶۴ بیتی و ۳۲ بیتی) را از بخش [Releases](https://github.com/Kourosh242/ZeroClip/releases/latest) دانلود کنید:
-- `ZeroClip_1.2.0_x64-setup.exe` (ویندوز ۱۰/۱۱ ۶۴ بیتی)
-- `ZeroClip_1.2.0_x86-setup.exe` (ویندوز ۱۰/۱۱ ۳۲ بیتی)
+- `ZeroClip_1.3.0_x64-setup.exe` (ویندوز ۱۰/۱۱ ۶۴ بیتی)
+- `ZeroClip_1.3.0_x86-setup.exe` (ویندوز ۱۰/۱۱ ۳۲ بیتی)
+
+## 🚀 تغییرات و بهبودهای نسخه ۱.۳.۰
+- **رفع کامل مشکل کلید میانبر `Alt+V`:** پیاده‌سازی مکانیزم دو لایه (پلاگین Tauri + تشخیص سطح سیستم‌عامل ویندوز با `GetAsyncKeyState` و دیبانس `300ms`) و مدیریت هوشمند فوکوس ویندوز؛ اکنون با فشردن `Alt+V` در هر شرایطی (چه پنجره مخفی باشد و چه پشت برنامه‌های دیگر قرار گرفته باشد) برنامه فوراً در جلوی تصویر ظاهر می‌شود.
+- **رفع مشکل ماندن پنجره روی سایر برنامه‌ها (`Always-on-Top` Fix):** اکنون `alwaysOnTop: false` و `skipTaskbar: false` تنظیم شده است تا وقتی پنجره یا برنامه دیگری را باز یا کلیک می‌کنید، ZeroClip به طور طبیعی به پشت آن پنجره برود و مزاحم فضای کاری شما نشود.
+- **بازنویسی و ارتقای الگوریتم بررسی بروزرسانی (Smart Updater Engine v2):** بررسی دقیق تگ‌ها و ریلیزهای گیت‌هاب (`/releases` و `/tags`) با الگوریتم ریاضی `SemVer`، تشخیص هوشمند معماری ویندوز (`64-bit x64` و `32-bit x86`) و دانلود و اجرای بی‌نقص فایل نصاب.
 
 ## 🚀 تغییرات و بهبودهای نسخه ۱.۲.۰
 - **موتور بروزرسانی هوشمند SemVer:** بررسی تمام نسخه‌های گیت‌هاب، مقایسه دقیق `remote > current` (جلوگیری از دانلود نسخه‌های قدیمی‌تر)، تشخیص خودکار معماری (`x64` / `x86`) و اجرای امن نصاب بدون خطای UAC (`Error 740`).

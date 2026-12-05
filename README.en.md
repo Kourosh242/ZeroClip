@@ -31,8 +31,13 @@ Unlike Electron-based clipboard managers that consume 150–300 MB of RAM, **Zer
 
 ## 📥 Download & Install
 Download the latest Windows installer (x64 & x86) from [Releases](https://github.com/Kourosh242/ZeroClip/releases/latest):
-- `ZeroClip_1.2.0_x64-setup.exe` (Windows 10/11 64-bit)
-- `ZeroClip_1.2.0_x86-setup.exe` (Windows 10/11 32-bit)
+- `ZeroClip_1.3.0_x64-setup.exe` (Windows 10/11 64-bit)
+- `ZeroClip_1.3.0_x86-setup.exe` (Windows 10/11 32-bit)
+
+## 🚀 What's New in v1.3.0
+- **Bulletproof `Alt+V` Global Shortcut:** Dual-layer hotkey registration (Tauri `global-shortcut` + Win32 `GetAsyncKeyState` fallback with 300ms debounce) and smart visibility/focus check (`!is_visible || is_minimized || !is_focused` -> bring to front).
+- **Fixed `Always-on-Top` Window Behavior:** Set `alwaysOnTop: false` and `skipTaskbar: false` so ZeroClip naturally goes behind other windows when you switch to another app.
+- **Smart Updater Engine v2:** Checks both `/releases` and `/tags` with lenient SemVer parsing (`1.3` -> `1.3.0`), `asset_ready` status, `x64`/`x86` asset matching, and unit tests.
 
 ## 🚀 What's New in v1.2.0
 - **SemVer Smart Updater:** Queries all GitHub releases, strictly checks `remote > current`, detects `x64`/`x86` architecture, validates PE magic bytes (`MZ`), and launches the installer cleanly without UAC `Error 740`.
