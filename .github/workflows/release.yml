@@ -98,16 +98,27 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
         run: |
-          TAG="v$(node -p \"require('./package.json').version\")"
-          gh release download "$TAG" --repo "${{ github.repository }}" --pattern latest.json --dir feed
-          python3 - <<'PY'
+          set -euo pipefail
+          TAG="v$(node -p 'require("./package.json").version')"
+          echo "checking $TAG"
+          gh release download "$TAG" --repo "$REPO" --pattern latest.json --dir feed
+          cat > check_feed.py <<'PYEOF'
           import json, sys
           feed = json.load(open("feed/latest.json"))
           platforms = feed.get("platforms", {})
-          missing = [p for p in ("windows-x86_64", "windows-i686")
-                     if not platforms.get(p, {}).get("signature")]
+          print("version:", feed.get("version"))
           print("platforms in feed:", sorted(platforms))
+          for name in ("windows-x86_64", "windows-i686"):
+              entry = platforms.get(name) or {}
+              sig = entry.get("signature") or ""
+              url = entry.get("url") or ""
+              print(f"{name}: signature={len(sig)} chars, url={url}")
+          missing = [p for p in ("windows-x86_64", "windows-i686")
+                     if not (platforms.get(p) or {}).get("signature")]
           if missing:
-              sys.exit("latest.json is missing signed entries for: " + ", ".join(missing))
-          PY
+              print("::error::latest.json is missing signed entries for: " + ", ".join(missing))
+              sys.exit(1)
+          PYEOF
+          python3 check_feed.py
