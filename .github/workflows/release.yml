@@ -39,8 +39,7 @@ jobs:
           # A key without a password is fine; a password that does not match the
           # key is not: fail here in seconds instead of after a 10 minute build.
           printf 'zeroclip signing secret check\n' > "$RUNNER_TEMP/probe.bin"
-          if ! npx --yes @tauri-apps/cli@2 signer sign "$RUNNER_TEMP/probe.bin" \
-               --app-version "$(node -p \"require('./package.json').version\")" >/dev/null 2>"$RUNNER_TEMP/sign.err"; then
+          if ! npx --yes @tauri-apps/cli@2 signer sign "$RUNNER_TEMP/probe.bin" >/dev/null 2>"$RUNNER_TEMP/sign.err"; then
             # Only the reason is printed: never the key or the password.
             REASON=$(grep -iE 'wrong password|failed to decode|error' "$RUNNER_TEMP/sign.err" | head -n 3 | tr '\n' ' ')
             fail "Signing secrets are unusable: ${REASON:-see the signer output}. Re-paste the two secrets (no spaces or trailing newlines)."
