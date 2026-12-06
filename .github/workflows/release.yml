@@ -28,15 +28,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check signing secrets are configured
+      - name: Check signing secrets are configured and match
         shell: bash
         env:
           SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
-          if [ -z "$SIGNING_KEY" ]; then
-            echo "::error::Secret TAURI_SIGNING_PRIVATE_KEY is missing. Updates must be signed (see README > Updates)."
-            exit 1
+          fail() { echo "::error::$1"; exit 1; }
+          [ -n "$SIGNING_KEY" ] || fail "Secret TAURI_SIGNING_PRIVATE_KEY is missing (see README > Updates)."
+          # A key without a password is fine; a password that does not match the
+          # key is not: fail here in seconds instead of after a 10 minute build.
+          printf 'zeroclip signing secret check\n' > "$RUNNER_TEMP/probe.bin"
+          if ! npx --yes @tauri-apps/cli@2 signer sign "$RUNNER_TEMP/probe.bin" \
+               --app-version "$(node -p \"require('./package.json').version\")" >/dev/null 2>"$RUNNER_TEMP/sign.err"; then
+            # Only the reason is printed: never the key or the password.
+            REASON=$(grep -iE 'wrong password|failed to decode|error' "$RUNNER_TEMP/sign.err" | head -n 3 | tr '\n' ' ')
+            fail "Signing secrets are unusable: ${REASON:-see the signer output}. Re-paste the two secrets (no spaces or trailing newlines)."
           fi
+          echo "Signing key and password match."
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -67,7 +76,12 @@ jobs:
         with:
           tagName: v__VERSION__
           releaseName: ZeroClip v__VERSION__
-          releaseBody: See CHANGELOG.md for details.
+          releaseBody: |
+            See CHANGELOG.md for the full list.
+
+            Runtime behaviour (clipboard, hotkey, installer, updater) is NOT covered by
+            CI. Please run the manual checklist in docs/TESTING.md before relying on
+            this build.
           releaseDraft: false
           prerelease: false
           includeUpdaterJson: true
