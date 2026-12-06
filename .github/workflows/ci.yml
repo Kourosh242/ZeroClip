@@ -2,10 +2,14 @@
   "name": "CI",
   "on": {
     "push": {
-      "branches": ["main"]
+      "branches": [
+        "main"
+      ]
     },
     "pull_request": {
-      "branches": ["main"]
+      "branches": [
+        "main"
+      ]
     }
   },
   "permissions": {
@@ -51,7 +55,12 @@
           "name": "Cargo check, clippy & tests",
           "shell": "bash",
           "working-directory": "src-tauri",
-          "run": "set +e\nexport CARGO_TERM_COLOR=never\nLOG=\"$RUNNER_TEMP/ci\"\nmkdir -p \"$LOG\"\ncargo tree -i webview2-com > \"$LOG/tree-webview2-com.log\" 2>&1\necho \"exit=$?\" >> \"$LOG/tree-webview2-com.log\"\ncargo tree -i windows > \"$LOG/tree-windows.log\" 2>&1\necho \"exit=$?\" >> \"$LOG/tree-windows.log\"\ncargo check --all-targets --message-format=short > \"$LOG/check.log\" 2>&1\necho \"exit=$?\" >> \"$LOG/check.log\"\ncargo clippy --all-targets --message-format=short > \"$LOG/clippy.log\" 2>&1\necho \"exit=$?\" >> \"$LOG/clippy.log\"\ncargo test > \"$LOG/test.log\" 2>&1\necho \"exit=$?\" >> \"$LOG/test.log\"\ncd ..\npython scripts/ci_report.py\n"
+          "run": "set +e\nexport CARGO_TERM_COLOR=never\nLOG=\"$RUNNER_TEMP/ci\"\nmkdir -p \"$LOG\"\ncargo tree -i webview2-com > \"$LOG/tree-webview2-com.log\" 2>&1\necho \"exit=$?\" >> \"$LOG/tree-webview2-com.log\"\ncargo tree -i windows > \"$LOG/tree-windows.log\" 2>&1\necho \"exit=$?\" >> \"$LOG/tree-windows.log\"\ncargo check --all-targets --message-format=short > \"$LOG/check.log\" 2>&1\necho \"exit=$?\" >> \"$LOG/check.log\"\ncargo clippy --all-targets --message-format=short > \"$LOG/clippy.log\" 2>&1\necho \"exit=$?\" >> \"$LOG/clippy.log\"\ncargo test > \"$LOG/test.log\" 2>&1\necho \"exit=$?\" >> \"$LOG/test.log\"\ncd ..\npython scripts/ci_report.py\n",
+          "env": {
+            "GH_TOKEN": "${{ secrets.GITHUB_TOKEN }}",
+            "SHA": "${{ github.sha }}",
+            "RUN_URL": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          }
         }
       ]
     }

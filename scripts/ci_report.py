@@ -73,7 +73,7 @@ def extract_errors(text):
     i = 0
     while i < len(lines):
         stripped = lines[i].strip()
-        if ERROR_RE.match(stripped) and "generated" not in stripped:
+        if ERROR_RE.match(stripped) and "generated" not in stripped and "could not compile" not in stripped:
             key = stripped
             if key in seen:
                 i += 1
