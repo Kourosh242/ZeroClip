@@ -1,5 +1,6 @@
 use crate::models::{BankInfo, ContentCategory};
 use regex::Regex;
+use std::sync::OnceLock;
 
 pub fn normalize_persian_digits(input: &str) -> String {
     input
@@ -133,6 +134,23 @@ pub fn detect_bank_card(text: &str) -> Option<BankInfo> {
     None
 }
 
+struct Regexes {
+    hex: Regex,
+    rgb: Regex,
+    hsl: Regex,
+    jwt: Regex,
+}
+
+fn regexes() -> &'static Regexes {
+    static R: OnceLock<Regexes> = OnceLock::new();
+    R.get_or_init(|| Regexes {
+        hex: Regex::new(r"^#([A-Fa-f0-9]{6}|[A-Fa-f0-9]{3}|[A-Fa-f0-9]{8})$").unwrap(),
+        rgb: Regex::new(r"^rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*(,\s*[\d.]+\s*)?\)$").unwrap(),
+        hsl: Regex::new(r"^hsla?\(\s*\d{1,3}\s*,\s*\d{1,3}%\s*,\s*\d{1,3}%\s*(,\s*[\d.]+\s*)?\)$").unwrap(),
+        jwt: Regex::new(r"^eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*$").unwrap(),
+    })
+}
+
 pub fn classify_text(text: &str) -> (ContentCategory, Option<String>) {
     let trimmed = text.trim();
 
@@ -142,17 +160,14 @@ pub fn classify_text(text: &str) -> (ContentCategory, Option<String>) {
         return (ContentCategory::BankCard, meta);
     }
 
-    // 2. Color (#HEX, rgb(), hsl())
-    let hex_re = Regex::new(r"^#([A-Fa-f0-9]{6}|[A-Fa-f0-9]{3}|[A-Fa-f0-9]{8})$").unwrap();
-    let rgb_re = Regex::new(r"^rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}").unwrap();
-    let hsl_re = Regex::new(r"^hsla?\(\s*\d{1,3}\s*,\s*\d{1,3}%").unwrap();
-    if hex_re.is_match(trimmed) || rgb_re.is_match(trimmed) || hsl_re.is_match(trimmed) {
+    // 2. Color (#HEX, rgb(), hsl()) - fully anchored so sentences are not mistaken for colors
+    let re = regexes();
+    if re.hex.is_match(trimmed) || re.rgb.is_match(trimmed) || re.hsl.is_match(trimmed) {
         return (ContentCategory::Color, None);
     }
 
     // 3. JSON / JWT
-    let jwt_re = Regex::new(r"^eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*$").unwrap();
-    if jwt_re.is_match(trimmed) {
+    if re.jwt.is_match(trimmed) {
         return (ContentCategory::JsonJwt, Some(r#"{"kind":"jwt"}"#.to_string()));
     }
     if (trimmed.starts_with('{') && trimmed.ends_with('}'))
@@ -192,4 +207,30 @@ pub fn classify_text(text: &str) -> (ContentCategory, Option<String>) {
     }
 
     (ContentCategory::Text, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sentences_starting_like_a_color_are_text() {
+        let (c, _) = classify_text("rgb(1,2,3) is the color I told you about, please reply");
+        assert_eq!(c, ContentCategory::Text);
+        let (c, _) = classify_text("hsl(10, 20%, 30%) and more words");
+        assert_eq!(c, ContentCategory::Text);
+    }
+
+    #[test]
+    fn real_colors_are_detected() {
+        for v in ["#fff", "#A1B2C3", "rgb(1, 2, 3)", "rgba(1,2,3,0.5)", "hsl(10, 20%, 30%)"] {
+            assert_eq!(classify_text(v).0, ContentCategory::Color, "{}", v);
+        }
+    }
+
+    #[test]
+    fn otp_and_link_still_work() {
+        assert_eq!(classify_text("482915").0, ContentCategory::SensitiveOtp);
+        assert_eq!(classify_text("https://example.com/a").0, ContentCategory::Link);
+    }
 }

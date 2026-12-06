@@ -10,6 +10,7 @@ const FILTERS: FilterCategory[] = [
   "code",
   "link",
   "image",
+  "files",
 ];
 
 export function CategoryPills() {

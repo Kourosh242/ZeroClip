@@ -11,6 +11,7 @@ pub enum ContentCategory {
     JsonJwt,
     Image,
     SensitiveOtp,
+    Files,
 }
 
 impl ContentCategory {
@@ -24,6 +25,7 @@ impl ContentCategory {
             ContentCategory::JsonJwt => "json_jwt",
             ContentCategory::Image => "image",
             ContentCategory::SensitiveOtp => "sensitive_otp",
+            ContentCategory::Files => "files",
         }
     }
 
@@ -36,6 +38,7 @@ impl ContentCategory {
             "json_jwt" => ContentCategory::JsonJwt,
             "image" => ContentCategory::Image,
             "sensitive_otp" => ContentCategory::SensitiveOtp,
+            "files" => ContentCategory::Files,
             _ => ContentCategory::Text,
         }
     }
@@ -84,7 +87,7 @@ impl Default for AppSettings {
             theme: "dark".to_string(),
             shortcut: "Alt+V".to_string(),
             max_history: 500,
-            auto_delete_days: 30,
+            auto_delete_days: 0,
             auto_burn_enabled: true,
             auto_burn_seconds: 60,
             excluded_apps: vec![

@@ -3,26 +3,23 @@ import { X, RefreshCw, Shield, Sliders, Info, Download } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { enable, disable } from "@tauri-apps/plugin-autostart";
+import { enable, disable, isEnabled } from "@tauri-apps/plugin-autostart";
 import { useClipStore } from "../store/useClipStore";
-import { AppSettings } from "../types";
-
-interface UpdateCheckResult {
-  current_version: string;
-  latest_version: string;
-  has_update: boolean;
-  arch: string;
-  asset_name?: string | null;
-  download_url?: string | null;
-  release_notes?: string | null;
-  html_url: string;
-}
+import type { KeyboardEvent as ReactKeyboardEvent } from "react";
+import { AppSettings, UpdateCheckResult } from "../types";
+import { shortcutFromEvent } from "../utils/lockdown";
+import { useAppVersion } from "../utils/version";
 
 export function SettingsModal() {
   const { t } = useTranslation();
-  const { settings, saveSettings, setSettingsOpen } = useClipStore();
+  const version = useAppVersion();
+  const settings = useClipStore((s) => s.settings);
+  const saveSettings = useClipStore((s) => s.saveSettings);
+  const setSettingsOpen = useClipStore((s) => s.setSettingsOpen);
   const [draft, setDraft] = useState<AppSettings>(settings);
+  const [excludedText, setExcludedText] = useState(settings.excluded_apps.join(", "));
   const [autostart, setAutostart] = useState(false);
+  const [initialAutostart, setInitialAutostart] = useState<boolean | null>(null);
   const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
   const [updateError, setUpdateError] = useState<string>("");
   const [checking, setChecking] = useState(false);
@@ -31,23 +28,55 @@ export function SettingsModal() {
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
-    listen<number>("update-download-progress", (e) => {
-      setProgress(e.payload);
-    }).then((fn) => (unlisten = fn));
+    let disposed = false;
+    listen<{ percent: number }>("update-download-progress", (e) => {
+      setProgress(Math.round(e.payload.percent));
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    });
     return () => {
+      disposed = true;
       unlisten?.();
     };
   }, []);
 
+  // Show the REAL autostart state (it used to start unchecked, so pressing Save
+  // silently turned autostart off).
+  useEffect(() => {
+    isEnabled()
+      .then((on) => {
+        setAutostart(on);
+        setInitialAutostart(on);
+      })
+      .catch(() => {});
+  }, []);
+
+  const handleShortcutKey = (e: ReactKeyboardEvent<HTMLInputElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const combo = shortcutFromEvent(e.nativeEvent);
+    if (combo) setDraft((d) => ({ ...d, shortcut: combo }));
+  };
+
   const handleSave = async () => {
-    await saveSettings(draft);
-    try {
-      if (autostart) {
-        await enable();
-      } else {
-        await disable();
-      }
-    } catch {}
+    await saveSettings({
+      ...draft,
+      excluded_apps: excludedText
+        .split(",")
+        .map((a) => a.trim())
+        .filter((a) => a.length > 0),
+    });
+    // Only touch autostart when the user actually changed it.
+    if (initialAutostart !== null && autostart !== initialAutostart) {
+      try {
+        if (autostart) {
+          await enable();
+        } else {
+          await disable();
+        }
+      } catch {}
+    }
     setSettingsOpen(false);
   };
 
@@ -66,14 +95,11 @@ export function SettingsModal() {
   };
 
   const handleDownloadInstall = async () => {
-    if (!updateResult?.download_url || !updateResult?.asset_name) return;
+    if (!updateResult?.asset_ready) return;
     setDownloading(true);
     setProgress(0);
     try {
-      await invoke("download_and_install_update", {
-        downloadUrl: updateResult.download_url,
-        assetName: updateResult.asset_name,
-      });
+      await invoke("download_and_install_update");
     } catch (err) {
       setUpdateError(String(err));
       setDownloading(false);
@@ -143,6 +169,23 @@ export function SettingsModal() {
               </div>
             </div>
 
+            <div>
+              <label className="mb-1 block text-zinc-500 dark:text-zinc-400">
+                {t("settingsModal.shortcut")}
+              </label>
+              <input
+                type="text"
+                readOnly
+                data-shortcut-capture="1"
+                value={draft.shortcut}
+                onKeyDown={handleShortcutKey}
+                className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-100 dark:bg-zinc-900 px-2.5 py-1.5 font-mono text-zinc-900 dark:text-zinc-100"
+              />
+              <p className="mt-1 text-[10px] text-zinc-500">
+                {t("settingsModal.shortcutHint")}
+              </p>
+            </div>
+
             <label className="flex items-center gap-2 text-zinc-700 dark:text-zinc-300 cursor-pointer">
               <input
                 type="checkbox"
@@ -184,7 +227,7 @@ export function SettingsModal() {
                   onChange={(e) =>
                     setDraft({
                       ...draft,
-                      auto_burn_seconds: Number(e.target.value) || 60,
+                      auto_burn_seconds: Number(e.target.value),
                     })
                   }
                   className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-100 dark:bg-zinc-900 px-2.5 py-1.5 text-zinc-900 dark:text-zinc-100"
@@ -208,6 +251,37 @@ export function SettingsModal() {
                 </select>
               </div>
             </div>
+
+            <div>
+              <label className="mb-1 block text-zinc-500 dark:text-zinc-400">
+                {t("settingsModal.autoDeleteDays")}
+              </label>
+              <input
+                type="number"
+                min={0}
+                value={draft.auto_delete_days}
+                onChange={(e) =>
+                  setDraft({ ...draft, auto_delete_days: Number(e.target.value) })
+                }
+                className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-100 dark:bg-zinc-900 px-2.5 py-1.5 text-zinc-900 dark:text-zinc-100"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block text-zinc-500 dark:text-zinc-400">
+                {t("settingsModal.excludedApps")}
+              </label>
+              <input
+                type="text"
+                dir="ltr"
+                value={excludedText}
+                onChange={(e) => setExcludedText(e.target.value)}
+                className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-100 dark:bg-zinc-900 px-2.5 py-1.5 font-mono text-zinc-900 dark:text-zinc-100"
+              />
+              <p className="mt-1 text-[10px] text-zinc-500">
+                {t("settingsModal.excludedAppsHint")}
+              </p>
+            </div>
           </section>
 
           {/* About & Smart Updater */}
@@ -219,7 +293,7 @@ export function SettingsModal() {
             <div className="flex items-center justify-between rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/60 p-3">
               <div>
                 <p className="font-semibold text-zinc-900 dark:text-zinc-200">
-                  ZeroClip v1.3.0
+                  ZeroClip v{version}
                 </p>
                 <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
                   github.com/Kourosh242/ZeroClip
@@ -243,7 +317,7 @@ export function SettingsModal() {
 
             {updateResult && !updateResult.has_update && (
               <p className="text-[11px] text-emerald-600 dark:text-emerald-400">
-                {t("settingsModal.upToDate")} ({updateResult.arch})
+                {t("settingsModal.upToDate", { version })} ({updateResult.arch})
               </p>
             )}
 
@@ -257,6 +331,14 @@ export function SettingsModal() {
                     {updateResult.arch}
                   </span>
                 </div>
+                <p className="text-[10px] text-zinc-500">
+                  {t("settingsModal.verifyNote")}
+                </p>
+                {!updateResult.asset_ready && (
+                  <p className="text-[11px] text-amber-500">
+                    {t("settingsModal.updateNotReady")}
+                  </p>
+                )}
                 {downloading ? (
                   <div className="space-y-1">
                     <div className="h-2 w-full overflow-hidden rounded-full bg-zinc-200 dark:bg-zinc-800">
@@ -270,7 +352,7 @@ export function SettingsModal() {
                     </p>
                   </div>
                 ) : (
-                  updateResult.download_url && (
+                  updateResult.asset_ready && (
                     <button
                       onClick={handleDownloadInstall}
                       className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-emerald-500 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400"

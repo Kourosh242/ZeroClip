@@ -1,145 +1,277 @@
-import { useEffect, useMemo } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { MouseEvent as ReactMouseEvent, UIEvent } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { useTranslation } from "react-i18next";
-import { Ghost } from "lucide-react";
+import { Ghost, AlertTriangle } from "lucide-react";
 import { useClipStore } from "./store/useClipStore";
 import { SpotlightHeader } from "./components/SpotlightHeader";
 import { CategoryPills } from "./components/CategoryPills";
 import { ClipboardCard } from "./components/ClipboardCard";
 import { QuickActionsMenu } from "./components/QuickActionsMenu";
+import { ContextMenu } from "./components/ContextMenu";
 import { SettingsModal } from "./components/SettingsModal";
-import { BankInfo } from "./types";
+import { ClipboardItem } from "./types";
+import { classifyBrowserShortcut } from "./utils/lockdown";
+import { useAppVersion } from "./utils/version";
+
+const PAGE_SIZE = 50;
+
+interface ContextMenuState {
+  x: number;
+  y: number;
+  item: ClipboardItem;
+}
 
 export default function App() {
   const { t } = useTranslation();
-  const {
-    items,
-    searchQuery,
-    activeFilter,
-    selectedIndex,
-    setSelectedIndex,
-    incognito,
-    isSettingsOpen,
-    isActionsOpen,
-    setActionsOpen,
-    toastMessage,
-    fetchItems,
-    fetchSettings,
-    pasteItem,
-    togglePin,
-    deleteItem,
-    hideWindow,
-  } = useClipStore();
+  const version = useAppVersion();
 
+  const items = useClipStore((s) => s.items);
+  const loaded = useClipStore((s) => s.loaded);
+  const searchQuery = useClipStore((s) => s.searchQuery);
+  const activeFilter = useClipStore((s) => s.activeFilter);
+  const selectedId = useClipStore((s) => s.selectedId);
+  const incognito = useClipStore((s) => s.incognito);
+  const isSettingsOpen = useClipStore((s) => s.isSettingsOpen);
+  const isActionsOpen = useClipStore((s) => s.isActionsOpen);
+  const toastMessage = useClipStore((s) => s.toastMessage);
+  const shortcutError = useClipStore((s) => s.shortcutError);
+  const shortcut = useClipStore((s) => s.settings.shortcut);
+
+  const setSelectedId = useClipStore((s) => s.setSelectedId);
+  const setActionsOpen = useClipStore((s) => s.setActionsOpen);
+  const setSettingsOpen = useClipStore((s) => s.setSettingsOpen);
+  const setWindowVisible = useClipStore((s) => s.setWindowVisible);
+  const fetchItems = useClipStore((s) => s.fetchItems);
+  const fetchSettings = useClipStore((s) => s.fetchSettings);
+  const fetchShortcutStatus = useClipStore((s) => s.fetchShortcutStatus);
+  const resetForHide = useClipStore((s) => s.resetForHide);
+  const pasteItem = useClipStore((s) => s.pasteItem);
+  const togglePin = useClipStore((s) => s.togglePin);
+  const deleteItem = useClipStore((s) => s.deleteItem);
+  const hideWindow = useClipStore((s) => s.hideWindow);
+
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
+
+  // ---------------------------------------------------------------- lifecycle
   useEffect(() => {
     fetchSettings();
-    fetchItems();
+    fetchShortcutStatus();
+    // If the window is already visible when React mounts, load the list right away.
+    if (document.visibilityState === "visible") {
+      setWindowVisible(true);
+    }
 
-    let unlistenClip: (() => void) | undefined;
-    let unlistenIncog: (() => void) | undefined;
-    let unlistenShown: (() => void) | undefined;
+    let disposed = false;
+    const unlisteners: Array<() => void> = [];
+    const add = (p: Promise<() => void>) => {
+      p.then((fn) => {
+        if (disposed) fn();
+        else unlisteners.push(fn);
+      });
+    };
 
-    listen("clipboard-updated", () => {
-      fetchItems();
-    }).then((fn) => (unlistenClip = fn));
-
-    listen<boolean>("incognito-changed", () => {
-      fetchSettings();
-    }).then((fn) => (unlistenIncog = fn));
-
-    listen("window-shown", () => {
-      setTimeout(() => {
-        document.getElementById("zeroclip-search-input")?.focus();
-      }, 30);
-    }).then((fn) => (unlistenShown = fn));
+    add(listen("clipboard-updated", () => fetchItems()));
+    add(listen("incognito-changed", () => fetchSettings()));
+    add(
+      listen("window-shown", () => {
+        setWindowVisible(true);
+        setVisibleCount(PAGE_SIZE);
+        fetchSettings();
+        fetchShortcutStatus();
+        fetchItems();
+        setTimeout(() => {
+          document.getElementById("zeroclip-search-input")?.focus();
+        }, 30);
+      })
+    );
+    add(
+      listen("window-hidden", () => {
+        // Release thumbnails / list state while ZeroClip sits in the tray.
+        resetForHide();
+        setVisibleCount(PAGE_SIZE);
+        setContextMenu(null);
+      })
+    );
 
     return () => {
-      unlistenClip?.();
-      unlistenIncog?.();
-      unlistenShown?.();
+      disposed = true;
+      unlisteners.forEach((fn) => fn());
     };
-  }, [fetchItems, fetchSettings]);
+  }, [
+    fetchItems,
+    fetchSettings,
+    fetchShortcutStatus,
+    resetForHide,
+    setWindowVisible,
+  ]);
 
-  const filteredItems = useMemo(() => {
-    return items.filter((item) => {
-      if (activeFilter === "pinned" && !item.is_pinned) return false;
-      if (
-        activeFilter !== "all" &&
-        activeFilter !== "pinned" &&
-        item.category !== activeFilter
-      ) {
-        return false;
-      }
-      if (searchQuery.trim()) {
-        const q = searchQuery.toLowerCase();
-        return item.content.toLowerCase().includes(q);
-      }
-      return true;
-    });
-  }, [items, activeFilter, searchQuery]);
+  // Server-side search/filter (debounced while typing). Also runs once when visible.
+  useEffect(() => {
+    const handle = setTimeout(() => fetchItems(), searchQuery ? 150 : 0);
+    return () => clearTimeout(handle);
+  }, [searchQuery, activeFilter, fetchItems]);
 
-  const selectedItem = filteredItems[selectedIndex] ?? null;
+  // ------------------------------------------------------------- derived data
+  const hasBurn = useMemo(() => items.some((i) => i.expires_at != null), [items]);
 
   useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (isSettingsOpen || isActionsOpen) {
-        if (e.key === "Escape") {
-          setActionsOpen(false);
-        }
+    if (!hasBurn) return;
+    const id = setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 1000);
+    return () => clearInterval(id);
+  }, [hasBurn]);
+
+  // Burned items disappear immediately instead of waiting for the next refresh.
+  const visibleItems = useMemo(
+    () =>
+      items.filter(
+        (i) => i.is_pinned || i.expires_at == null || i.expires_at > nowSec
+      ),
+    [items, nowSec]
+  );
+
+  const selectedIndex = useMemo(() => {
+    const idx = visibleItems.findIndex((i) => i.id === selectedId);
+    return idx >= 0 ? idx : 0;
+  }, [visibleItems, selectedId]);
+  const selectedItem = visibleItems[selectedIndex] ?? null;
+
+  useEffect(() => {
+    if (!selectedItem) return;
+    document
+      .getElementById(`clip-item-${selectedItem.id}`)
+      ?.scrollIntoView({ block: "nearest" });
+  }, [selectedItem?.id]);
+
+  // ------------------------------------------------------ keyboard handling
+  const live = useRef({ selectedItem, modalOpen: false });
+  live.current = {
+    selectedItem,
+    modalOpen: isSettingsOpen || isActionsOpen || contextMenu !== null,
+  };
+
+  // Layer 1: capture phase, matched on the physical key (works with Persian layout).
+  // Browser shortcuts (print, save page, view source, reload, devtools, zoom...) are
+  // blocked; Ctrl+P pins the selected item and Ctrl+F focuses ZeroClip's own search.
+  useEffect(() => {
+    const onKeyCapture = (e: KeyboardEvent) => {
+      if (
+        e.target instanceof HTMLElement &&
+        e.target.dataset.shortcutCapture === "1"
+      ) {
         return;
       }
+      const action = classifyBrowserShortcut(e);
+      if (!action) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.repeat) return;
+      if (action === "pin") {
+        const { selectedItem: current, modalOpen } = live.current;
+        if (current && !modalOpen) togglePin(current.id);
+      } else if (action === "find") {
+        document.getElementById("zeroclip-search-input")?.focus();
+      }
+    };
+    window.addEventListener("keydown", onKeyCapture, { capture: true });
+    return () =>
+      window.removeEventListener("keydown", onKeyCapture, { capture: true });
+  }, [togglePin]);
+
+  // Layer 2: list navigation.
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        if (contextMenu) setContextMenu(null);
+        else if (isSettingsOpen) setSettingsOpen(false);
+        else if (isActionsOpen) setActionsOpen(false);
+        else hideWindow();
+        return;
+      }
+      if (isSettingsOpen || isActionsOpen || contextMenu) return;
+
+      const searchValue =
+        e.target instanceof HTMLInputElement ? e.target.value : "";
 
       if (e.key === "ArrowDown") {
         e.preventDefault();
-        setSelectedIndex(
-          Math.min(selectedIndex + 1, Math.max(0, filteredItems.length - 1))
-        );
+        const next = Math.min(selectedIndex + 1, visibleItems.length - 1);
+        if (next >= 0) {
+          setVisibleCount((v) => Math.max(v, next + 10));
+          setSelectedId(visibleItems[next].id);
+        }
       } else if (e.key === "ArrowUp") {
         e.preventDefault();
-        setSelectedIndex(Math.max(0, selectedIndex - 1));
+        const prev = Math.max(0, selectedIndex - 1);
+        if (visibleItems[prev]) setSelectedId(visibleItems[prev].id);
       } else if (e.key === "Enter" && selectedItem) {
         e.preventDefault();
-        let textToPaste = selectedItem.content;
-        if (selectedItem.category === "bank_card" && selectedItem.metadata) {
-          try {
-            const bank = JSON.parse(selectedItem.metadata) as BankInfo;
-            textToPaste = bank.raw_card;
-          } catch {}
-        }
-        pasteItem(textToPaste, !e.shiftKey);
+        pasteItem(selectedItem.id, !e.shiftKey);
       } else if (e.key === "Tab" && selectedItem) {
         e.preventDefault();
-        setActionsOpen(true);
-      } else if (e.key === "Delete" && selectedItem) {
+        if (selectedItem.category !== "image" && selectedItem.category !== "files") {
+          setActionsOpen(true);
+        }
+      } else if (e.key === "Delete" && selectedItem && searchValue.length === 0) {
+        // While text is in the search box, Delete edits the text instead.
         e.preventDefault();
+        const neighbour =
+          visibleItems[selectedIndex + 1] ?? visibleItems[selectedIndex - 1];
+        setSelectedId(neighbour ? neighbour.id : null);
         deleteItem(selectedItem.id);
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "p" && selectedItem) {
-        e.preventDefault();
-        togglePin(selectedItem.id);
-      } else if (e.key === "Escape") {
-        e.preventDefault();
-        hideWindow();
       }
     };
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [
-    filteredItems,
+    visibleItems,
     selectedIndex,
     selectedItem,
     isSettingsOpen,
     isActionsOpen,
-    setSelectedIndex,
+    contextMenu,
+    setSelectedId,
     setActionsOpen,
+    setSettingsOpen,
     pasteItem,
     deleteItem,
-    togglePin,
     hideWindow,
   ]);
 
+  // ------------------------------------------------------------ card handlers
+  const handleSelect = useCallback((id: number) => setSelectedId(id), [setSelectedId]);
+  const handlePaste = useCallback((id: number) => pasteItem(id, true), [pasteItem]);
+  const handleOpenActions = useCallback(
+    (id: number) => {
+      setSelectedId(id);
+      setActionsOpen(true);
+    },
+    [setSelectedId, setActionsOpen]
+  );
+  const handleContextMenu = useCallback(
+    (e: ReactMouseEvent, item: ClipboardItem) => {
+      e.preventDefault();
+      setSelectedId(item.id);
+      setContextMenu({ x: e.clientX, y: e.clientY, item });
+    },
+    [setSelectedId]
+  );
+
+  const handleScroll = (e: UIEvent<HTMLDivElement>) => {
+    const el = e.currentTarget;
+    if (el.scrollTop + el.clientHeight >= el.scrollHeight - 200) {
+      setVisibleCount((v) => Math.min(v + PAGE_SIZE, Math.max(PAGE_SIZE, visibleItems.length)));
+    }
+  };
+
+  const shown = visibleItems.slice(0, visibleCount);
+
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/95 dark:bg-[#09090B]/95 backdrop-blur-xl shadow-2xl">
+    <div className="flex h-screen w-screen flex-col overflow-hidden rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/95 dark:bg-[#09090B]/95 shadow-2xl">
       <SpotlightHeader />
       <CategoryPills />
 
@@ -150,24 +282,36 @@ export default function App() {
         </div>
       )}
 
-      <div className="flex-1 space-y-1 overflow-y-auto p-3">
-        {filteredItems.length === 0 ? (
+      {shortcutError && (
+        <button
+          onClick={() => setSettingsOpen(true)}
+          className="flex items-center justify-center gap-2 bg-rose-500/15 py-1 text-[11px] font-medium text-rose-400 hover:bg-rose-500/25"
+        >
+          <AlertTriangle className="h-3.5 w-3.5" />
+          <span>{t("toast.shortcutTaken", { shortcut })}</span>
+        </button>
+      )}
+
+      <div
+        className="flex-1 space-y-1 overflow-y-auto p-3"
+        onScroll={handleScroll}
+      >
+        {!loaded ? null : visibleItems.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center text-center">
             <p className="text-sm font-medium text-zinc-400">{t("emptyState")}</p>
             <p className="mt-1 text-xs text-zinc-500">{t("emptyHint")}</p>
           </div>
         ) : (
-          filteredItems.map((item, idx) => (
+          shown.map((item) => (
             <ClipboardCard
               key={item.id}
               item={item}
-              isSelected={idx === selectedIndex}
-              onSelect={() => setSelectedIndex(idx)}
-              onPaste={() => pasteItem(item.content, true)}
-              onOpenActions={() => {
-                setSelectedIndex(idx);
-                setActionsOpen(true);
-              }}
+              isSelected={item.id === selectedItem?.id}
+              nowSec={item.expires_at != null ? nowSec : 0}
+              onSelect={handleSelect}
+              onPaste={handlePaste}
+              onOpenActions={handleOpenActions}
+              onContextMenu={handleContextMenu}
             />
           ))
         )}
@@ -182,12 +326,12 @@ export default function App() {
           <span>Esc {t("shortcuts.close")}</span>
         </div>
         <span className="font-mono text-[10px] text-emerald-500/80">
-          ZeroClip v1.3.0
+          ZeroClip v{version}
         </span>
       </div>
 
       {toastMessage && (
-        <div className="fixed bottom-12 left-1/2 -translate-x-1/2 z-50 rounded-full bg-emerald-500 px-4 py-1.5 text-xs font-semibold text-zinc-950 shadow-lg">
+        <div className="fixed bottom-12 left-1/2 -translate-x-1/2 z-50 max-w-[90%] truncate rounded-full bg-emerald-500 px-4 py-1.5 text-xs font-semibold text-zinc-950 shadow-lg">
           {toastMessage}
         </div>
       )}
@@ -196,6 +340,16 @@ export default function App() {
         <QuickActionsMenu
           item={selectedItem}
           onClose={() => setActionsOpen(false)}
+        />
+      )}
+
+      {contextMenu && (
+        <ContextMenu
+          x={contextMenu.x}
+          y={contextMenu.y}
+          item={contextMenu.item}
+          onClose={() => setContextMenu(null)}
+          onOpenActions={handleOpenActions}
         />
       )}
 

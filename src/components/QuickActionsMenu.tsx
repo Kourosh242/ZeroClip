@@ -11,7 +11,10 @@ interface Props {
 
 export function QuickActionsMenu({ item, onClose }: Props) {
   const { t } = useTranslation();
-  const { pasteItem, transformItemInPlace } = useClipStore();
+  const pasteItem = useClipStore((s) => s.pasteItem);
+  const transformItemInPlace = useClipStore((s) => s.transformItemInPlace);
+  const showToast = useClipStore((s) => s.showToast);
+  const canTransform = item.category !== "image" && item.category !== "files";
 
   let bankInfo: BankInfo | null = null;
   if (item.category === "bank_card" && item.metadata) {
@@ -27,7 +30,7 @@ export function QuickActionsMenu({ item, onClose }: Props) {
       await transformItemInPlace(item.id, action);
       onClose();
     } catch (err) {
-      alert(String(err));
+      showToast(`${t("toast.error")} ${typeof err === "string" ? err : String(err)}`);
     }
   };
 
@@ -65,7 +68,7 @@ export function QuickActionsMenu({ item, onClose }: Props) {
               <button
                 onClick={(e) => {
                   e.stopPropagation();
-                  pasteItem(bankInfo!.raw_card, true);
+                  pasteItem(item.id, true, "raw_card");
                   onClose();
                 }}
                 className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-start text-xs text-zinc-800 dark:text-zinc-200 hover:bg-emerald-500/15 hover:text-emerald-600 dark:hover:text-emerald-300"
@@ -76,7 +79,7 @@ export function QuickActionsMenu({ item, onClose }: Props) {
               <button
                 onClick={(e) => {
                   e.stopPropagation();
-                  pasteItem(bankInfo!.formatted_card, true);
+                  pasteItem(item.id, true, "formatted_card");
                   onClose();
                 }}
                 className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-start text-xs text-zinc-800 dark:text-zinc-200 hover:bg-emerald-500/15 hover:text-emerald-600 dark:hover:text-emerald-300"
@@ -87,6 +90,21 @@ export function QuickActionsMenu({ item, onClose }: Props) {
             </>
           )}
 
+          {!canTransform && (
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                pasteItem(item.id, true);
+                onClose();
+              }}
+              className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-start text-xs text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+            >
+              <span>{t("actions.paste")}</span>
+            </button>
+          )}
+
+          {canTransform && (
+            <>
           <button
             onClick={(e) => runTransform(e, "digits_to_en")}
             className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-start text-xs text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800"
@@ -159,6 +177,8 @@ export function QuickActionsMenu({ item, onClose }: Props) {
           >
             <span>{t("actions.md5")}</span>
           </button>
+            </>
+          )}
         </div>
       </div>
     </div>

@@ -1,155 +1,196 @@
-use crate::classifier::classify_text;
-use crate::crypto::sha256_hex;
+//! Clipboard monitor.
+//!
+//! Change detection uses `GetClipboardSequenceNumber()` (a cheap integer) instead of
+//! reading and re-encoding the clipboard every 250 ms. Before any content is read the
+//! clipboard is checked for the "do not record" formats used by password managers, and
+//! the *owner* of the clipboard (the app that copied) is checked against the
+//! user-editable exclusion list. Skipped content is never read into memory.
+
 use crate::db::Database;
-use crate::models::ContentCategory;
-use arboard::Clipboard;
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-use chrono::Utc;
-use image::{ImageBuffer, Rgba};
-use std::io::Cursor;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use tauri::{AppHandle, Emitter};
+use std::sync::atomic::{AtomicBool, AtomicU32};
+use std::sync::Arc;
+use tauri::AppHandle;
 
 #[cfg(windows)]
-fn get_foreground_process_name() -> Option<String> {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::ProcessStatus::GetModuleBaseNameW;
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
-
-    unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.is_null() {
-            return None;
-        }
-        let mut pid: u32 = 0;
-        GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid == 0 {
-            return None;
-        }
-        let handle = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid);
-        if handle.is_null() {
-            return None;
-        }
-        let mut buf = [0u16; 260];
-        let len = GetModuleBaseNameW(handle, std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32);
-        CloseHandle(handle);
-        if len > 0 {
-            Some(String::from_utf16_lossy(&buf[..len as usize]))
-        } else {
-            None
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn get_foreground_process_name() -> Option<String> {
-    None
-}
-
 pub fn start_clipboard_listener(
     app: AppHandle,
     db: Arc<Database>,
     incognito: Arc<AtomicBool>,
-    last_internal_hash: Arc<Mutex<String>>,
+    skip_seq: Arc<AtomicU32>,
 ) {
-    std::thread::spawn(move || {
-        let mut clipboard = match Clipboard::new() {
-            Ok(c) => c,
-            Err(_) => return,
-        };
-        let mut last_hash = String::new();
+    std::thread::spawn(move || run(app, db, incognito, skip_seq));
+}
 
-        loop {
-            std::thread::sleep(Duration::from_millis(250));
+#[cfg(not(windows))]
+pub fn start_clipboard_listener(
+    _app: AppHandle,
+    _db: Arc<Database>,
+    _incognito: Arc<AtomicBool>,
+    _skip_seq: Arc<AtomicU32>,
+) {
+}
 
-            if incognito.load(Ordering::Relaxed) {
+#[cfg(windows)]
+enum Captured {
+    Stored,
+    Nothing,
+}
+
+#[cfg(windows)]
+fn run(app: AppHandle, db: Arc<Database>, incognito: Arc<AtomicBool>, skip_seq: Arc<AtomicU32>) {
+    use crate::winclip;
+    use arboard::Clipboard;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    use tauri::{Emitter, Manager};
+
+    let mut clipboard: Option<Clipboard> = None;
+    // Whatever is on the clipboard when ZeroClip starts is not recorded.
+    let mut last_seq = winclip::sequence_number();
+    let mut retry_seq = 0u32;
+    let mut retries = 0u8;
+
+    loop {
+        std::thread::sleep(Duration::from_millis(250));
+
+        let seq = winclip::sequence_number();
+        if seq == last_seq {
+            continue;
+        }
+        // Advance first: content that is skipped (Ghost mode, excluded app, password
+        // manager, our own paste) must never be picked up later.
+        last_seq = seq;
+
+        if seq == skip_seq.load(Ordering::Relaxed) {
+            continue;
+        }
+        if incognito.load(Ordering::Relaxed) {
+            continue;
+        }
+        if winclip::clipboard_excluded_by_format() {
+            continue;
+        }
+        let settings = db.get_settings();
+        if let Some(owner) = winclip::clipboard_owner_process_name() {
+            if settings
+                .excluded_apps
+                .iter()
+                .any(|ex| ex.trim().eq_ignore_ascii_case(&owner))
+            {
                 continue;
             }
+        }
 
-            let settings = db.get_settings();
-            if let Some(proc_name) = get_foreground_process_name() {
-                if settings
-                    .excluded_apps
-                    .iter()
-                    .any(|ex| ex.eq_ignore_ascii_case(&proc_name))
-                {
-                    continue;
+        if clipboard.is_none() {
+            clipboard = Clipboard::new().ok();
+        }
+        let cb = match clipboard.as_mut() {
+            Some(c) => c,
+            None => continue,
+        };
+
+        match capture(cb, &db, &settings) {
+            Captured::Stored => {
+                retries = 0;
+                let visible = app
+                    .get_webview_window("main")
+                    .and_then(|w| w.is_visible().ok())
+                    .unwrap_or(false);
+                if visible {
+                    let _ = app.emit("clipboard-updated", ());
                 }
             }
-
-            if let Ok(text) = clipboard.get_text() {
-                if text.trim().is_empty() {
-                    continue;
+            Captured::Nothing => {
+                // The source app may still be filling the clipboard: retry a few times.
+                if seq != retry_seq {
+                    retry_seq = seq;
+                    retries = 0;
                 }
-                let hash = sha256_hex(&text);
-                {
-                    let mut internal = last_internal_hash.lock().unwrap_or_else(|e| e.into_inner());
-                    if *internal == hash {
-                        last_hash = hash.clone();
-                        *internal = String::new();
-                        continue;
-                    }
-                }
-                if hash != last_hash {
-                    last_hash = hash.clone();
-                    let (category, metadata) = classify_text(&text);
-                    let expires_at = if category == ContentCategory::SensitiveOtp && settings.auto_burn_enabled {
-                        Some(Utc::now().timestamp() + settings.auto_burn_seconds)
-                    } else {
-                        None
-                    };
-
-                    if db
-                        .upsert_item(
-                            &text,
-                            &hash,
-                            &category,
-                            metadata.as_deref(),
-                            expires_at,
-                            settings.max_history,
-                        )
-                        .is_ok()
-                    {
-                        let _ = app.emit("clipboard-updated", ());
-                    }
-                }
-            } else if let Ok(img) = clipboard.get_image() {
-                let width = img.width as u32;
-                let height = img.height as u32;
-                if let Some(buffer) =
-                    ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(width, height, img.bytes.into_owned())
-                {
-                    let mut png_bytes: Vec<u8> = Vec::new();
-                    let mut cursor = Cursor::new(&mut png_bytes);
-                    if buffer
-                        .write_to(&mut cursor, image::ImageFormat::Png)
-                        .is_ok()
-                    {
-                        let data_uri = format!("data:image/png;base64,{}", BASE64.encode(&png_bytes));
-                        let hash = sha256_hex(&data_uri);
-                        if hash != last_hash {
-                            last_hash = hash.clone();
-                            let meta = serde_json::json!({ "width": width, "height": height }).to_string();
-                            if db
-                                .upsert_item(
-                                    &data_uri,
-                                    &hash,
-                                    &ContentCategory::Image,
-                                    Some(&meta),
-                                    None,
-                                    settings.max_history,
-                                )
-                                .is_ok()
-                            {
-                                let _ = app.emit("clipboard-updated", ());
-                            }
-                        }
-                    }
+                if retries < 3 {
+                    retries += 1;
+                    last_seq = seq.wrapping_sub(1);
                 }
             }
         }
-    });
+    }
+}
+
+#[cfg(windows)]
+fn capture(
+    cb: &mut arboard::Clipboard,
+    db: &Database,
+    settings: &crate::models::AppSettings,
+) -> Captured {
+    use crate::classifier::classify_text;
+    use crate::images;
+    use crate::models::ContentCategory;
+    use crate::winclip;
+    use chrono::Utc;
+
+    // 1. Files copied in Explorer (CF_HDROP)
+    if let Some(files) = winclip::read_file_list() {
+        let joined = files.join("\n");
+        let meta = serde_json::json!({ "count": files.len() }).to_string();
+        return match db.upsert_item(
+            &joined,
+            &ContentCategory::Files,
+            Some(&meta),
+            None,
+            settings.max_history,
+        ) {
+            Ok(()) => Captured::Stored,
+            Err(_) => Captured::Nothing,
+        };
+    }
+
+    // 2. Text
+    if let Ok(text) = cb.get_text() {
+        if !text.trim().is_empty() {
+            let (category, metadata) = classify_text(&text);
+            let expires_at = if settings.auto_burn_enabled && category == ContentCategory::SensitiveOtp {
+                Some(Utc::now().timestamp() + settings.auto_burn_seconds)
+            } else {
+                None
+            };
+            return match db.upsert_item(
+                &text,
+                &category,
+                metadata.as_deref(),
+                expires_at,
+                settings.max_history,
+            ) {
+                Ok(()) => Captured::Stored,
+                Err(_) => Captured::Nothing,
+            };
+        }
+    }
+
+    // 3. Image: hash the raw pixels first, only encode when the image is new.
+    if let Ok(img) = cb.get_image() {
+        let (w, h) = (img.width as u32, img.height as u32);
+        let mut raw = img.bytes.into_owned();
+        if raw.len() > images::MAX_RAW_BYTES {
+            return Captured::Nothing;
+        }
+        images::fix_zero_alpha(&mut raw);
+        let hash = db.image_hash(w, h, &raw);
+        if db.touch_hash(&hash) {
+            return Captured::Stored;
+        }
+        let result = match images::process_rgba(w, h, raw) {
+            Ok(p) => {
+                let meta = serde_json::json!({ "width": w, "height": h }).to_string();
+                match db.insert_image(&hash, &p.thumb_data_uri, &meta, &p.png, settings.max_history) {
+                    Ok(()) => Captured::Stored,
+                    Err(_) => Captured::Nothing,
+                }
+            }
+            Err(_) => Captured::Nothing,
+        };
+        // All pixel buffers are dropped here; give the pages back to Windows.
+        winclip::trim_working_set();
+        return result;
+    }
+
+    Captured::Nothing
 }

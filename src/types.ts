@@ -6,7 +6,8 @@ export type ContentCategory =
   | "bank_card"
   | "json_jwt"
   | "image"
-  | "sensitive_otp";
+  | "sensitive_otp"
+  | "files";
 
 export interface BankInfo {
   bin: string;
@@ -48,4 +49,16 @@ export type FilterCategory =
   | "bank_card"
   | "code"
   | "link"
-  | "image";
+  | "image"
+  | "files";
+
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+  asset_ready: boolean;
+  arch: string;
+  asset_name?: string | null;
+  release_notes?: string | null;
+  html_url: string;
+}

@@ -13,6 +13,9 @@ jobs:
   publish-tauri:
     strategy:
       fail-fast: false
+      # One architecture at a time: both jobs merge their platform into the same
+      # latest.json, running them in parallel could drop one of the entries.
+      max-parallel: 1
       matrix:
         include:
           - target: x86_64-pc-windows-msvc
@@ -24,6 +27,16 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+
+      - name: Check signing secrets are configured
+        shell: bash
+        env:
+          SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [ -z "$SIGNING_KEY" ]; then
+            echo "::error::Secret TAURI_SIGNING_PRIVATE_KEY is missing. Updates must be signed (see README > Updates)."
+            exit 1
+          fi
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -44,21 +57,43 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Build frontend
-        run: npm run build
-
-      - name: Build Tauri App (${{ matrix.arch }})
+      # `tauri build` runs `npm run build` itself (beforeBuildCommand).
+      - name: Build, sign & publish (${{ matrix.arch }})
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
+          tagName: v__VERSION__
+          releaseName: ZeroClip v__VERSION__
+          releaseBody: See CHANGELOG.md for details.
+          releaseDraft: false
+          prerelease: false
+          includeUpdaterJson: true
+          updaterJsonPreferNsis: true
           args: --target ${{ matrix.target }}
 
-      - name: Upload Release Assets (${{ matrix.arch }})
-        uses: softprops/action-gh-release@v2
-        if: startsWith(github.ref, 'refs/tags/')
+  verify-update-feed:
+    needs: publish-tauri
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: latest.json must contain both architectures with signatures
+        shell: bash
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          files: src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe
-          generate_release_notes: true
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v$(node -p "require('./package.json').version")"
+          gh release download "$TAG" --repo "${{ github.repository }}" --pattern latest.json --dir feed
+          python3 - <<'PY'
+          import json, sys
+          feed = json.load(open("feed/latest.json"))
+          platforms = feed.get("platforms", {})
+          missing = [p for p in ("windows-x86_64", "windows-i686")
+                     if not platforms.get(p, {}).get("signature")]
+          print("platforms in feed:", sorted(platforms))
+          if missing:
+              sys.exit("latest.json is missing signed entries for: " + ", ".join(missing))
+          PY

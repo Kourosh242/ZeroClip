@@ -7,27 +7,36 @@ interface ClipState {
   items: ClipboardItem[];
   searchQuery: string;
   activeFilter: FilterCategory;
-  selectedIndex: number;
+  selectedId: number | null;
   incognito: boolean;
   settings: AppSettings;
   isSettingsOpen: boolean;
   isActionsOpen: boolean;
   toastMessage: string | null;
+  shortcutError: string | null;
+  /** False while the window is hidden: nothing is fetched, no list is kept in memory. */
+  windowVisible: boolean;
+  /** True once the list for the current visibility/filter has been loaded. */
+  loaded: boolean;
 
   setSearchQuery: (q: string) => void;
   setActiveFilter: (f: FilterCategory) => void;
-  setSelectedIndex: (idx: number) => void;
+  setSelectedId: (id: number | null) => void;
+  setWindowVisible: (visible: boolean) => void;
   setSettingsOpen: (open: boolean) => void;
   setActionsOpen: (open: boolean) => void;
   showToast: (msg: string) => void;
+  resetForHide: () => void;
 
   fetchItems: () => Promise<void>;
   fetchSettings: () => Promise<void>;
+  fetchShortcutStatus: () => Promise<void>;
   saveSettings: (s: AppSettings) => Promise<void>;
   togglePin: (id: number) => Promise<void>;
   deleteItem: (id: number) => Promise<void>;
   panicWipe: () => Promise<void>;
-  pasteItem: (content: string, autoPaste?: boolean) => Promise<void>;
+  pasteItem: (id: number, autoPaste?: boolean, variant?: string) => Promise<void>;
+  saveImage: (id: number) => Promise<void>;
   toggleIncognito: () => Promise<void>;
   transformItemInPlace: (id: number, action: string) => Promise<void>;
   hideWindow: () => Promise<void>;
@@ -38,7 +47,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   theme: "dark",
   shortcut: "Alt+V",
   max_history: 500,
-  auto_delete_days: 30,
+  auto_delete_days: 0,
   auto_burn_enabled: true,
   auto_burn_seconds: 60,
   excluded_apps: ["KeePass.exe", "1Password.exe", "Bitwarden.exe"],
@@ -52,20 +61,31 @@ function applyThemeAndDirection(settings: AppSettings) {
   document.documentElement.style.colorScheme = isDark ? "dark" : "light";
 }
 
+function errText(err: unknown): string {
+  return typeof err === "string" ? err : err instanceof Error ? err.message : String(err);
+}
+
+// Ignore out-of-order responses (fast typing / quick filter changes).
+let fetchSeq = 0;
+
 export const useClipStore = create<ClipState>((set, get) => ({
   items: [],
   searchQuery: "",
   activeFilter: "all",
-  selectedIndex: 0,
+  selectedId: null,
   incognito: false,
   settings: DEFAULT_SETTINGS,
   isSettingsOpen: false,
   isActionsOpen: false,
   toastMessage: null,
+  shortcutError: null,
+  windowVisible: false,
+  loaded: false,
 
-  setSearchQuery: (searchQuery) => set({ searchQuery, selectedIndex: 0 }),
-  setActiveFilter: (activeFilter) => set({ activeFilter, selectedIndex: 0 }),
-  setSelectedIndex: (selectedIndex) => set({ selectedIndex }),
+  setSearchQuery: (searchQuery) => set({ searchQuery, selectedId: null }),
+  setActiveFilter: (activeFilter) => set({ activeFilter, selectedId: null }),
+  setSelectedId: (selectedId) => set({ selectedId }),
+  setWindowVisible: (windowVisible) => set({ windowVisible }),
   setSettingsOpen: (isSettingsOpen) => set({ isSettingsOpen }),
   setActionsOpen: (isActionsOpen) => set({ isActionsOpen }),
   showToast: (msg) => {
@@ -77,10 +97,34 @@ export const useClipStore = create<ClipState>((set, get) => ({
     }, 2500);
   },
 
+  // Called when the window is hidden: drop every heavy piece of UI state (thumbnails,
+  // search text) so the WebView can release memory while ZeroClip sits in the tray.
+  resetForHide: () => {
+    fetchSeq++;
+    set({
+      windowVisible: false,
+      loaded: false,
+      items: [],
+      searchQuery: "",
+      activeFilter: "all",
+      selectedId: null,
+      isSettingsOpen: false,
+      isActionsOpen: false,
+      toastMessage: null,
+    });
+  },
+
   fetchItems: async () => {
+    if (!get().windowVisible) return;
+    const my = ++fetchSeq;
+    const { searchQuery, activeFilter } = get();
     try {
-      const items = await invoke<ClipboardItem[]>("get_items", { limit: 200 });
-      set({ items });
+      const items = await invoke<ClipboardItem[]>("get_items", {
+        limit: 200,
+        query: searchQuery.trim() || null,
+        filter: activeFilter === "all" ? null : activeFilter,
+      });
+      if (my === fetchSeq) set({ items, loaded: true });
     } catch {}
   },
 
@@ -93,24 +137,44 @@ export const useClipStore = create<ClipState>((set, get) => ({
     } catch {}
   },
 
-  saveSettings: async (settings) => {
-    const oldShortcut = get().settings.shortcut;
+  fetchShortcutStatus: async () => {
     try {
-      await invoke("save_settings", { settings });
-      if (oldShortcut !== settings.shortcut) {
+      const err = await invoke<string | null>("get_shortcut_status");
+      set({ shortcutError: err ?? null });
+    } catch {}
+  },
+
+  saveSettings: async (incoming) => {
+    const oldShortcut = get().settings.shortcut;
+    let next = incoming;
+    if (oldShortcut !== incoming.shortcut) {
+      try {
         await invoke("update_shortcut", {
           oldShortcut,
-          newShortcut: settings.shortcut,
+          newShortcut: incoming.shortcut,
         });
+        set({ shortcutError: null });
+      } catch {
+        // Keep the working shortcut and tell the user; other settings are still saved.
+        next = { ...incoming, shortcut: oldShortcut };
+        get().showToast(i18n.t("toast.shortcutFailed"));
       }
-    } catch {}
-    applyThemeAndDirection(settings);
-    set({ settings });
+    }
+    try {
+      await invoke("save_settings", { settings: next });
+    } catch (err) {
+      get().showToast(`${i18n.t("toast.error")} ${errText(err)}`);
+    }
+    applyThemeAndDirection(next);
+    set({ settings: next });
   },
 
   togglePin: async (id) => {
     try {
-      await invoke("toggle_pin", { id });
+      const pinned = await invoke<boolean>("toggle_pin", { id });
+      get().showToast(i18n.t(pinned ? "toast.pinned" : "toast.unpinned"));
+      // Keep the same item selected after the list re-sorts.
+      set({ selectedId: id });
       await get().fetchItems();
     } catch {}
   },
@@ -125,15 +189,24 @@ export const useClipStore = create<ClipState>((set, get) => ({
   panicWipe: async () => {
     try {
       await invoke("panic_wipe");
-      set({ items: [], selectedIndex: 0 });
+      set({ items: [], selectedId: null });
     } catch {}
   },
 
-  pasteItem: async (content, autoPaste = true) => {
+  pasteItem: async (id, autoPaste = true, variant) => {
     try {
-      await invoke("paste_item", { content, autoPaste });
-    } catch {
-      await navigator.clipboard?.writeText(content);
+      await invoke("paste_item_by_id", { id, autoPaste, variant: variant ?? null });
+    } catch (err) {
+      get().showToast(`${i18n.t("toast.error")} ${errText(err)}`);
+    }
+  },
+
+  saveImage: async (id) => {
+    try {
+      const path = await invoke<string>("save_image_by_id", { id });
+      get().showToast(`${i18n.t("toast.imageSaved")} ${path}`);
+    } catch (err) {
+      get().showToast(`${i18n.t("toast.error")} ${errText(err)}`);
     }
   },
 
@@ -154,11 +227,7 @@ export const useClipStore = create<ClipState>((set, get) => ({
     set((state) => ({
       items: state.items.map((it) => (it.id === id ? updated : it)),
     }));
-    const msg =
-      get().settings.language === "fa"
-        ? "تغییرات اعمال و کپی شد! ✨"
-        : "Transformed & copied to clipboard! ✨";
-    get().showToast(msg);
+    get().showToast(i18n.t("toast.transformed"));
   },
 
   hideWindow: async () => {

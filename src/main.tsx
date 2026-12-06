@@ -12,6 +12,9 @@ import "@fontsource/jetbrains-mono/500.css";
 import "./i18n";
 import App from "./App";
 import "./index.css";
+import { installBrowserLockdown } from "./utils/lockdown";
+
+installBrowserLockdown();
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>

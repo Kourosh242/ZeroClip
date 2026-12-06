@@ -16,5 +16,5 @@ Thank you for your interest in contributing to **ZeroClip**!
    ```
 
 ## Pull Request Guidelines
-- Ensure `npm run build` and `cargo clippy --all-targets -- -D warnings` pass with zero errors.
+- Ensure `npm run build` and `cargo clippy --all-targets` and `cargo test` pass (this is what CI runs).
 - Never commit secrets, `.db` files, or signing keys.

@@ -1,3 +1,5 @@
+import { memo } from "react";
+import type { MouseEvent as ReactMouseEvent } from "react";
 import {
   CreditCard,
   Pin,
@@ -8,6 +10,8 @@ import {
   KeyRound,
   Image as ImageIcon,
   FileText,
+  Files,
+  Save,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { BankInfo, ClipboardItem } from "../types";
@@ -17,20 +21,35 @@ import { useClipStore } from "../store/useClipStore";
 interface Props {
   item: ClipboardItem;
   isSelected: boolean;
-  onSelect: () => void;
-  onPaste: () => void;
-  onOpenActions: () => void;
+  /** Current time in seconds; only changes for items that have a burn timer. */
+  nowSec: number;
+  onSelect: (id: number) => void;
+  onPaste: (id: number) => void;
+  onOpenActions: (id: number) => void;
+  onContextMenu: (e: ReactMouseEvent, item: ClipboardItem) => void;
 }
 
-export function ClipboardCard({
+function baseName(path: string): string {
+  const parts = path.split(/[\\/]/);
+  return parts[parts.length - 1] || path;
+}
+
+function ClipboardCardInner({
   item,
   isSelected,
+  nowSec,
   onSelect,
   onPaste,
   onOpenActions,
+  onContextMenu,
 }: Props) {
-  const { i18n } = useTranslation();
-  const { togglePin, deleteItem } = useClipStore();
+  const { t, i18n } = useTranslation();
+  const togglePin = useClipStore((s) => s.togglePin);
+  const deleteItem = useClipStore((s) => s.deleteItem);
+  const saveImage = useClipStore((s) => s.saveImage);
+
+  const isImage = item.category === "image";
+  const isFiles = item.category === "files";
 
   const dir = detectTextDirection(item.content, item.category);
   const fontClass = getFontClass(item.content, item.category);
@@ -43,16 +62,21 @@ export function ClipboardCard({
   }
 
   let imageDims: { width: number; height: number } | null = null;
-  if (item.category === "image" && item.metadata) {
+  if (isImage && item.metadata) {
     try {
       imageDims = JSON.parse(item.metadata);
     } catch {}
   }
 
   const remainingBurn =
-    item.expires_at != null
-      ? Math.max(0, item.expires_at - Math.floor(Date.now() / 1000))
-      : null;
+    item.expires_at != null ? Math.max(0, item.expires_at - nowSec) : null;
+
+  const fileNames = isFiles
+    ? item.content
+        .split("\n")
+        .map((p) => p.trim())
+        .filter((p) => p.length > 0)
+    : [];
 
   const renderIcon = () => {
     switch (item.category) {
@@ -67,6 +91,8 @@ export function ClipboardCard({
         return <KeyRound className="h-4 w-4 text-amber-400" />;
       case "image":
         return <ImageIcon className="h-4 w-4 text-purple-400" />;
+      case "files":
+        return <Files className="h-4 w-4 text-orange-400" />;
       case "color":
         return (
           <span
@@ -81,9 +107,11 @@ export function ClipboardCard({
 
   return (
     <div
-      onClick={onSelect}
-      onDoubleClick={onPaste}
-      className={`group flex items-start gap-3 rounded-xl px-3 py-2.5 cursor-pointer transition-all ${
+      id={`clip-item-${item.id}`}
+      onClick={() => onSelect(item.id)}
+      onDoubleClick={() => onPaste(item.id)}
+      onContextMenu={(e) => onContextMenu(e, item)}
+      className={`group flex items-start gap-3 rounded-xl px-3 py-2.5 cursor-pointer transition-colors ${
         isSelected
           ? "bg-emerald-500/10 ring-1 ring-emerald-500/40"
           : "hover:bg-zinc-200/60 dark:hover:bg-zinc-800/50"
@@ -109,11 +137,12 @@ export function ClipboardCard({
               {bankInfo.formatted_card}
             </p>
           </div>
-        ) : item.category === "image" ? (
+        ) : isImage ? (
           <div className="flex items-center gap-3">
             <img
               src={item.content}
               alt="Clipboard"
+              draggable={false}
               className="h-12 w-16 rounded-md object-cover border border-zinc-700"
             />
             {imageDims && (
@@ -121,6 +150,35 @@ export function ClipboardCard({
                 {imageDims.width} × {imageDims.height}
               </span>
             )}
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                saveImage(item.id);
+              }}
+              className="flex items-center gap-1 rounded-md bg-purple-500/15 px-2 py-1 text-[11px] font-medium text-purple-400 hover:bg-purple-500/25 transition-colors"
+            >
+              <Save className="h-3 w-3" />
+              <span>{t("actions.saveImage")}</span>
+            </button>
+          </div>
+        ) : isFiles ? (
+          <div className="flex flex-col gap-0.5" dir="ltr">
+            {fileNames.slice(0, 3).map((p) => (
+              <p
+                key={p}
+                className="truncate font-mono text-xs text-zinc-800 dark:text-zinc-200"
+              >
+                {baseName(p)}
+              </p>
+            ))}
+            {fileNames.length > 3 && (
+              <span className="text-[11px] text-zinc-400">
+                +{fileNames.length - 3}
+              </span>
+            )}
+            <span className="text-[10px] text-zinc-500">
+              {t("filesCount", { count: fileNames.length })}
+            </span>
           </div>
         ) : (
           <p
@@ -138,15 +196,17 @@ export function ClipboardCard({
             🔥 {remainingBurn}s
           </span>
         )}
-        <button
-          onClick={(e) => {
-            e.stopPropagation();
-            onOpenActions();
-          }}
-          className="rounded-md p-1 text-zinc-400 opacity-0 group-hover:opacity-100 hover:bg-zinc-700/50 hover:text-emerald-400 transition-all"
-        >
-          <Wand2 className="h-3.5 w-3.5" />
-        </button>
+        {!isImage && !isFiles && (
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenActions(item.id);
+            }}
+            className="rounded-md p-1 text-zinc-400 opacity-0 group-hover:opacity-100 hover:bg-zinc-700/50 hover:text-emerald-400 transition-all"
+          >
+            <Wand2 className="h-3.5 w-3.5" />
+          </button>
+        )}
         <button
           onClick={(e) => {
             e.stopPropagation();
@@ -173,3 +233,5 @@ export function ClipboardCard({
     </div>
   );
 }
+
+export const ClipboardCard = memo(ClipboardCardInner);

@@ -1,15 +1,20 @@
 # 🔒 Security Policy / سیاست امنیتی ZeroClip
 
 ## 🇮🇷 فارسی
-امنیت داده‌های کلیپ‌بورد شما در **ZeroClip** اولویت اول ماست:
-- **رمزنگاری در حالت سکون (Encryption at Rest):** تمام آیتم‌های ذخیره‌شده در دیتابیس SQLite با الگوریتم **AES-256-GCM** و Nonce تصادفی ۹۶ بیتی رمزنگاری می‌شوند.
-- **مدیریت کلید سخت‌افزاری/سیستمی:** کلید اصلی ۲۵۶ بیتی با CSPRNG تولید شده و در **Windows Credential Manager** ذخیره می‌شود.
-- **پاکسازی حافظه:** کلیدها و رشته‌های حساس بلافاصله پس از استفاده با `zeroize` از حافظه رم پاک می‌شوند.
-- **گزارش آسیب‌پذیری:** لطفاً آسیب‌پذیری‌های امنیتی را به‌صورت خصوصی از طریق GitHub Security Advisories گزارش دهید.
+- **رمزنگاری در حالت سکون:** محتوا، متادیتا (از جمله اطلاعات کارت بانکی)، بندانگشتی و تصویر کامل با **AES-256-GCM** و Nonce تصادفی ۹۶ بیتی (از CSPRNG سیستم‌عامل، برای هر رمزنگاری جدید) رمز می‌شوند.
+- **کلید:** کلید ۲۵۶ بیتی با CSPRNG ساخته و فقط در **Windows Credential Manager** نگهداری می‌شود؛ فقط وقتی وجود نداشته باشد ساخته می‌شود و در خطاهای موقت هرگز بازنویسی نمی‌شود.
+- **هش محتوا:** برای حذف تکراری‌ها از HMAC-SHA256 با زیرکلید مشتق‌شده استفاده می‌شود (نه SHA-256 ساده).
+- **مدیرهای رمز:** قالب‌های `ExcludeClipboardContentFromMonitorProcessing`، `Clipboard Viewer Ignore` و `CanIncludeInClipboardHistory=0` پیش از خواندن محتوا بررسی می‌شوند.
+- **بروزرسانی:** امضای minisign نصاب پیش از اجرا بررسی می‌شود.
+- **محدودیت‌ها (صادقانه):** کلید اصلی و بافرهای رمزگشایی‌شده در طول استفاده در حافظه وجود دارند و همه‌ی کپی‌های موقت متن پاک (zeroize) **نمی‌شوند**. ZeroClip در برابر بدافزار هم‌سطح کاربر (همان حساب ویندوز) محافظت **نمی‌کند**.
+- **گزارش آسیب‌پذیری:** لطفاً به‌صورت خصوصی از طریق GitHub Security Advisories گزارش دهید.
 
 ## 🌐 English
-ZeroClip treats your clipboard data with vault-grade security:
-- **Encryption at Rest:** All clipboard items in SQLite are encrypted using **AES-256-GCM** with random 96-bit nonces.
-- **Key Management:** The 256-bit master key is generated via CSPRNG and stored in **Windows Credential Manager** (`com.kourosh242.zeroclip`).
-- **Memory Hygiene:** Sensitive keys and decrypted buffers are wiped from RAM using `zeroize`.
-- **Reporting Vulnerabilities:** Please report security issues privately via GitHub Security Advisories.
+- **Encryption at rest:** content, metadata (including bank-card data), thumbnails and full-size images are encrypted with **AES-256-GCM**, a fresh random 96-bit nonce per encryption from the OS CSPRNG, stored with the ciphertext.
+- **Key management:** the 256-bit master key comes from the CSPRNG and lives only in **Windows Credential Manager** (`com.kourosh242.zeroclip`). It is created only if the credential does not exist and is never overwritten on transient errors. The key struct is zeroized on drop.
+- **Content hashes:** de-duplication uses HMAC-SHA256 with a key derived from the master key (not a plain SHA-256 that could be brute-forced for short secrets).
+- **Password managers:** `ExcludeClipboardContentFromMonitorProcessing`, `Clipboard Viewer Ignore` and `CanIncludeInClipboardHistory = 0` are honoured before any content is read; the exclusion list is matched against the clipboard owner.
+- **Updates:** minisign signature verified against the embedded public key before the installer is executed; HTTPS GitHub release URLs only.
+- **Secure deletion:** `PRAGMA secure_delete`, WAL checkpoint and `VACUUM` on wipe.
+- **Known limitations:** the key and decrypted data exist in process memory while the app is running, and not every temporary copy of decrypted text is zeroized. ZeroClip does **not** defend against malware running as the same Windows user.
+- **Reporting Vulnerabilities:** please report security issues privately via GitHub Security Advisories.

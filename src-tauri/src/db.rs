@@ -1,13 +1,56 @@
 use crate::crypto::CryptoManager;
+use crate::images;
 use crate::models::{AppSettings, ClipboardItem, ContentCategory};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use chrono::Utc;
 use rusqlite::{params, Connection};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
+
+/// Text longer than this is truncated in list responses (the full text is only read
+/// by Rust when it is pasted / transformed).
+pub const PREVIEW_MAX_CHARS: usize = 2000;
+const SCHEMA_VERSION: i64 = 2;
+
+const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS clipboard_items (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        encrypted_content TEXT NOT NULL,
+        content_hash TEXT NOT NULL UNIQUE,
+        category TEXT NOT NULL,
+        is_pinned INTEGER NOT NULL DEFAULT 0,
+        metadata TEXT,
+        expires_at INTEGER,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_updated_at ON clipboard_items(updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_expires_at ON clipboard_items(expires_at);
+    CREATE INDEX IF NOT EXISTS idx_pin_updated ON clipboard_items(is_pinned DESC, updated_at DESC);
+    CREATE TABLE IF NOT EXISTS image_blobs (
+        item_id INTEGER PRIMARY KEY REFERENCES clipboard_items(id) ON DELETE CASCADE,
+        data BLOB NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    );";
 
 pub struct Database {
     conn: Mutex<Connection>,
     crypto: CryptoManager,
+    settings: RwLock<AppSettings>,
+}
+
+pub fn truncate_preview(s: String) -> String {
+    if s.chars().count() <= PREVIEW_MAX_CHARS {
+        s
+    } else {
+        s.chars().take(PREVIEW_MAX_CHARS).collect()
+    }
+}
+
+fn sqle(e: rusqlite::Error) -> String {
+    e.to_string()
 }
 
 impl Database {
@@ -18,196 +61,315 @@ impl Database {
         let db_path = app_data_dir.join("zeroclip.db");
         let conn = Connection::open(db_path)
             .map_err(|e| format!("Failed to open SQLite DB: {}", e))?;
-
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             CREATE TABLE IF NOT EXISTS clipboard_items (
-                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                 encrypted_content TEXT NOT NULL,
-                 content_hash TEXT NOT NULL UNIQUE,
-                 category TEXT NOT NULL,
-                 is_pinned INTEGER NOT NULL DEFAULT 0,
-                 metadata TEXT,
-                 expires_at INTEGER,
-                 created_at INTEGER NOT NULL,
-                 updated_at INTEGER NOT NULL
-             );
-             CREATE INDEX IF NOT EXISTS idx_updated_at ON clipboard_items(updated_at DESC);
-             CREATE INDEX IF NOT EXISTS idx_expires_at ON clipboard_items(expires_at);
-             CREATE TABLE IF NOT EXISTS settings (
-                 key TEXT PRIMARY KEY,
-                 value TEXT NOT NULL
-             );",
-        )
-        .map_err(|e| format!("Failed to initialize tables: {}", e))?;
+        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")
+            .map_err(|e| format!("Failed to configure SQLite: {}", e))?;
 
         let crypto = CryptoManager::init()?;
+        Self::with_parts(conn, crypto)
+    }
 
-        Ok(Self {
+    pub fn with_parts(conn: Connection, crypto: CryptoManager) -> Result<Self, String> {
+        // secure_delete: freed pages are zeroed, so deleted rows do not linger in the file.
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON;")
+            .map_err(|e| format!("Failed to configure SQLite: {}", e))?;
+        conn.execute_batch(SCHEMA)
+            .map_err(|e| format!("Failed to initialize tables: {}", e))?;
+
+        let db = Self {
             conn: Mutex::new(conn),
             crypto,
+            settings: RwLock::new(AppSettings::default()),
+        };
+        let migrated = db.migrate()?;
+        let mut loaded = db.load_settings_from_db();
+        if let Ok(mut w) = db.settings.write() {
+            *w = loaded.clone();
+        }
+        if migrated && loaded.auto_delete_days != 0 {
+            // `auto_delete_days` was never enforced before v1.4.0. Do not suddenly delete
+            // old history on upgrade: the user opts in from Settings.
+            loaded.auto_delete_days = 0;
+            let _ = db.save_settings(&loaded);
+        }
+        Ok(db)
+    }
+
+    // ---------------------------------------------------------------- hashing
+
+    pub fn content_hash(&self, text: &str) -> String {
+        self.crypto.hmac_hex(&[b"txt", text.as_bytes()])
+    }
+
+    pub fn image_hash(&self, width: u32, height: u32, rgba: &[u8]) -> String {
+        self.crypto
+            .hmac_hex(&[b"img", &width.to_le_bytes(), &height.to_le_bytes(), rgba])
+    }
+
+    fn enc_meta(&self, meta: Option<&str>) -> Result<Option<String>, String> {
+        match meta {
+            Some(m) => Ok(Some(self.crypto.encrypt(m)?)),
+            None => Ok(None),
+        }
+    }
+
+    fn dec_meta(&self, stored: Option<String>) -> Option<String> {
+        stored.and_then(|v| match self.crypto.decrypt(&v) {
+            Ok(p) => Some(p),
+            // Unmigrated legacy plaintext JSON (v1.3.0) is tolerated; anything else is dropped.
+            Err(_) if v.trim_start().starts_with('{') => Some(v),
+            Err(_) => None,
         })
+    }
+
+    // -------------------------------------------------------------- migration
+
+    /// Returns true when a v1 -> v2 migration actually ran.
+    fn migrate(&self) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let ver: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(sqle)?;
+        if ver >= SCHEMA_VERSION {
+            return Ok(false);
+        }
+
+        let ids: Vec<i64> = {
+            let mut stmt = conn
+                .prepare("SELECT id FROM clipboard_items")
+                .map_err(sqle)?;
+            let rows = stmt.query_map([], |r| r.get::<_, i64>(0)).map_err(sqle)?;
+            let collected: Vec<i64> = rows.filter_map(|r| r.ok()).collect();
+            collected
+        };
+
+        let _ = conn.execute_batch("BEGIN IMMEDIATE");
+        for id in &ids {
+            let row: Result<(String, String, Option<String>), rusqlite::Error> = conn.query_row(
+                "SELECT encrypted_content, category, metadata FROM clipboard_items WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            );
+            let (enc, cat, meta) = match row {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            // Rows that cannot be decrypted with the current key can never be recovered.
+            let plain = match self.crypto.decrypt(&enc) {
+                Ok(p) => p,
+                Err(_) => {
+                    let _ = conn.execute("DELETE FROM clipboard_items WHERE id = ?1", params![id]);
+                    continue;
+                }
+            };
+
+            let ok = if cat == "image" {
+                self.migrate_image_row(&conn, *id, &plain)
+            } else {
+                let new_hash = self.content_hash(&plain);
+                let new_meta = match meta {
+                    Some(m) => self.crypto.encrypt(&m).ok(),
+                    None => None,
+                };
+                conn.execute(
+                    "UPDATE clipboard_items SET content_hash = ?1, metadata = ?2 WHERE id = ?3",
+                    params![new_hash, new_meta, id],
+                )
+                .is_ok()
+            };
+            if !ok {
+                let _ = conn.execute("DELETE FROM clipboard_items WHERE id = ?1", params![id]);
+            }
+        }
+        let _ = conn.execute_batch("COMMIT");
+        conn.execute_batch(&format!("PRAGMA user_version = {};", SCHEMA_VERSION))
+            .map_err(sqle)?;
+        if !ids.is_empty() {
+            // Purge legacy plaintext metadata / hashes from free pages and the WAL.
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            let _ = conn.execute_batch("VACUUM;");
+        }
+        Ok(true)
+    }
+
+    /// Converts a v1.3.0 `data:image/png;base64,...` row into thumbnail + encrypted blob.
+    fn migrate_image_row(&self, conn: &Connection, id: i64, plain: &str) -> bool {
+        let b64 = match plain.strip_prefix("data:image/png;base64,") {
+            Some(b) => b,
+            None => return false,
+        };
+        let png = match BASE64.decode(b64) {
+            Ok(b) => b,
+            Err(_) => return false,
+        };
+        let (w, h, mut rgba) = match images::decode_png(&png) {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        images::fix_zero_alpha(&mut rgba);
+        let hash = self.image_hash(w, h, &rgba);
+        let processed = match images::process_rgba(w, h, rgba) {
+            Ok(p) => p,
+            Err(_) => return false,
+        };
+        let meta = serde_json::json!({ "width": w, "height": h }).to_string();
+        let enc_thumb = match self.crypto.encrypt(&processed.thumb_data_uri) {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        let enc_meta = match self.crypto.encrypt(&meta) {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        let blob = match self.crypto.encrypt_bytes(&processed.png) {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        let updated = conn
+            .execute(
+                "UPDATE clipboard_items SET encrypted_content = ?1, content_hash = ?2, metadata = ?3 WHERE id = ?4",
+                params![enc_thumb, hash, enc_meta, id],
+            )
+            .is_ok();
+        updated
+            && conn
+                .execute(
+                    "INSERT OR REPLACE INTO image_blobs (item_id, data) VALUES (?1, ?2)",
+                    params![id, blob],
+                )
+                .is_ok()
+    }
+
+    // ----------------------------------------------------------------- writes
+
+    fn prune(conn: &Connection, max_history: i64) {
+        conn.execute(
+            "DELETE FROM clipboard_items WHERE is_pinned = 0 AND id NOT IN (
+                SELECT id FROM clipboard_items WHERE is_pinned = 0 ORDER BY updated_at DESC, id DESC LIMIT ?1
+            )",
+            params![max_history.max(1)],
+        )
+        .ok();
     }
 
     pub fn upsert_item(
         &self,
         content: &str,
-        content_hash: &str,
         category: &ContentCategory,
         metadata: Option<&str>,
         expires_at: Option<i64>,
         max_history: i64,
-    ) -> Result<ClipboardItem, String> {
+    ) -> Result<(), String> {
         let now = Utc::now().timestamp();
+        let hash = self.content_hash(content);
         let encrypted = self.crypto.encrypt(content)?;
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let enc_meta = self.enc_meta(metadata)?;
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
 
         conn.execute(
             "INSERT INTO clipboard_items (encrypted_content, content_hash, category, is_pinned, metadata, expires_at, created_at, updated_at)
              VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?6)
              ON CONFLICT(content_hash) DO UPDATE SET
                  updated_at = excluded.updated_at,
-                 expires_at = excluded.expires_at",
-            params![
-                encrypted,
-                content_hash,
-                category.as_str(),
-                metadata,
-                expires_at,
-                now
-            ],
+                 expires_at = CASE WHEN is_pinned = 1 THEN NULL ELSE excluded.expires_at END",
+            params![encrypted, hash, category.as_str(), enc_meta, expires_at, now],
         )
         .map_err(|e| format!("Upsert error: {}", e))?;
-
-        // Enforce max_history for unpinned items
-        conn.execute(
-            "DELETE FROM clipboard_items WHERE is_pinned = 0 AND id NOT IN (
-                SELECT id FROM clipboard_items WHERE is_pinned = 0 ORDER BY updated_at DESC LIMIT ?1
-            )",
-            params![max_history],
-        )
-        .ok();
-
-        let id = conn.last_insert_rowid();
-        Ok(ClipboardItem {
-            id,
-            content: content.to_string(),
-            content_hash: content_hash.to_string(),
-            category: category.clone(),
-            is_pinned: false,
-            metadata: metadata.map(|s| s.to_string()),
-            expires_at,
-            created_at: now,
-            updated_at: now,
-        })
+        Self::prune(&conn, max_history);
+        Ok(())
     }
 
-    pub fn get_items(&self, limit: i64) -> Result<Vec<ClipboardItem>, String> {
+    /// If an item with this hash already exists, bump it to the top and return true.
+    pub fn touch_hash(&self, hash: &str) -> bool {
         let now = Utc::now().timestamp();
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-
-        // Clean up expired OTP/passwords first
         conn.execute(
-            "DELETE FROM clipboard_items WHERE expires_at IS NOT NULL AND expires_at <= ?1",
-            params![now],
+            "UPDATE clipboard_items SET updated_at = ?1 WHERE content_hash = ?2",
+            params![now, hash],
         )
-        .ok();
-
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, encrypted_content, content_hash, category, is_pinned, metadata, expires_at, created_at, updated_at
-                 FROM clipboard_items
-                 ORDER BY is_pinned DESC, updated_at DESC
-                 LIMIT ?1",
-            )
-            .map_err(|e| e.to_string())?;
-
-        let rows = stmt
-            .query_map(params![limit], |row| {
-                let encrypted: String = row.get(1)?;
-                let content = self
-                    .crypto
-                    .decrypt(&encrypted)
-                    .unwrap_or_else(|_| "[Decryption Error]".to_string());
-                let cat_str: String = row.get(3)?;
-                Ok(ClipboardItem {
-                    id: row.get(0)?,
-                    content,
-                    content_hash: row.get(2)?,
-                    category: ContentCategory::parse_category(&cat_str),
-                    is_pinned: row.get::<_, i64>(4)? != 0,
-                    metadata: row.get(5)?,
-                    expires_at: row.get(6)?,
-                    created_at: row.get(7)?,
-                    updated_at: row.get(8)?,
-                })
-            })
-            .map_err(|e| e.to_string())?;
-
-        let mut items = Vec::new();
-        for r in rows {
-            if let Ok(item) = r {
-                items.push(item);
-            }
-        }
-        Ok(items)
+        .map(|n| n > 0)
+        .unwrap_or(false)
     }
 
-    pub fn get_item_by_id(&self, id: i64) -> Result<ClipboardItem, String> {
+    pub fn insert_image(
+        &self,
+        hash: &str,
+        thumb_data_uri: &str,
+        meta_json: &str,
+        png: &[u8],
+        max_history: i64,
+    ) -> Result<(), String> {
+        let now = Utc::now().timestamp();
+        let enc_thumb = self.crypto.encrypt(thumb_data_uri)?;
+        let enc_meta = self.crypto.encrypt(meta_json)?;
+        let blob = self.crypto.encrypt_bytes(png)?;
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.query_row(
-            "SELECT id, encrypted_content, content_hash, category, is_pinned, metadata, expires_at, created_at, updated_at
-             FROM clipboard_items WHERE id = ?1",
-            params![id],
-            |row| {
-                let encrypted: String = row.get(1)?;
-                let content = self
-                    .crypto
-                    .decrypt(&encrypted)
-                    .unwrap_or_else(|_| "[Decryption Error]".to_string());
-                let cat_str: String = row.get(3)?;
-                Ok(ClipboardItem {
-                    id: row.get(0)?,
-                    content,
-                    content_hash: row.get(2)?,
-                    category: ContentCategory::parse_category(&cat_str),
-                    is_pinned: row.get::<_, i64>(4)? != 0,
-                    metadata: row.get(5)?,
-                    expires_at: row.get(6)?,
-                    created_at: row.get(7)?,
-                    updated_at: row.get(8)?,
-                })
-            },
+
+        conn.execute(
+            "INSERT INTO clipboard_items (encrypted_content, content_hash, category, is_pinned, metadata, expires_at, created_at, updated_at)
+             VALUES (?1, ?2, 'image', 0, ?3, NULL, ?4, ?4)
+             ON CONFLICT(content_hash) DO UPDATE SET updated_at = excluded.updated_at",
+            params![enc_thumb, hash, enc_meta, now],
         )
-        .map_err(|e| format!("Item not found: {}", e))
+        .map_err(|e| format!("Upsert error: {}", e))?;
+        let id: i64 = conn
+            .query_row(
+                "SELECT id FROM clipboard_items WHERE content_hash = ?1",
+                params![hash],
+                |r| r.get(0),
+            )
+            .map_err(sqle)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO image_blobs (item_id, data) VALUES (?1, ?2)",
+            params![id, blob],
+        )
+        .map_err(sqle)?;
+        Self::prune(&conn, max_history);
+        Ok(())
     }
 
+    /// Re-encrypts an item with new text. Returns `Err("DUPLICATE")` when another item
+    /// already holds exactly this text.
     pub fn update_item_in_place(
         &self,
         id: i64,
         new_content: &str,
-        new_hash: &str,
+        category: &ContentCategory,
+        metadata: Option<&str>,
     ) -> Result<ClipboardItem, String> {
         let now = Utc::now().timestamp();
+        let hash = self.content_hash(new_content);
         let encrypted = self.crypto.encrypt(new_content)?;
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.execute(
-            "UPDATE clipboard_items SET encrypted_content = ?1, content_hash = ?2, updated_at = ?3 WHERE id = ?4",
-            params![encrypted, new_hash, now, id],
-        )
-        .map_err(|e| format!("Failed to update item in-place: {}", e))?;
-        drop(conn);
+        let enc_meta = self.enc_meta(metadata)?;
+        {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let res = conn.execute(
+                "UPDATE clipboard_items SET encrypted_content = ?1, content_hash = ?2, category = ?3, metadata = ?4, updated_at = ?5 WHERE id = ?6",
+                params![encrypted, hash, category.as_str(), enc_meta, now, id],
+            );
+            match res {
+                Ok(_) => {}
+                Err(rusqlite::Error::SqliteFailure(f, _))
+                    if f.code == rusqlite::ErrorCode::ConstraintViolation =>
+                {
+                    return Err("DUPLICATE".to_string());
+                }
+                Err(e) => return Err(format!("Failed to update item in-place: {}", e)),
+            }
+        }
         self.get_item_by_id(id)
     }
 
     pub fn toggle_pin(&self, id: i64) -> Result<bool, String> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        // A pinned item must never be auto-burned: pinning clears its expiry.
         conn.execute(
-            "UPDATE clipboard_items SET is_pinned = CASE WHEN is_pinned = 0 THEN 1 ELSE 0 END WHERE id = ?1",
+            "UPDATE clipboard_items SET
+                 expires_at = CASE WHEN is_pinned = 0 THEN NULL ELSE expires_at END,
+                 is_pinned = CASE WHEN is_pinned = 0 THEN 1 ELSE 0 END
+             WHERE id = ?1",
             params![id],
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(sqle)?;
 
         let pinned: i64 = conn
             .query_row(
@@ -221,43 +383,350 @@ impl Database {
 
     pub fn delete_item(&self, id: i64) -> Result<(), String> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute("DELETE FROM image_blobs WHERE item_id = ?1", params![id])
+            .map_err(sqle)?;
         conn.execute("DELETE FROM clipboard_items WHERE id = ?1", params![id])
-            .map_err(|e| e.to_string())?;
+            .map_err(sqle)?;
         Ok(())
     }
 
     pub fn clear_all(&self) -> Result<(), String> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.execute("DELETE FROM clipboard_items", [])
-            .map_err(|e| e.to_string())?;
+        conn.execute_batch("DELETE FROM image_blobs; DELETE FROM clipboard_items;")
+            .map_err(sqle)?;
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let _ = conn.execute_batch("VACUUM;");
         Ok(())
     }
 
-    pub fn get_settings(&self) -> AppSettings {
-        let conn = match self.conn.lock() {
-            Ok(c) => c,
-            Err(_) => return AppSettings::default(),
+    /// Removes expired (auto-burn) items and, if configured, items older than
+    /// `auto_delete_days`. Pinned items are never removed. Returns the number of rows removed.
+    pub fn purge_expired(&self, auto_delete_days: i64) -> usize {
+        let now = Utc::now().timestamp();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut removed = conn
+            .execute(
+                "DELETE FROM clipboard_items WHERE is_pinned = 0 AND expires_at IS NOT NULL AND expires_at <= ?1",
+                params![now],
+            )
+            .unwrap_or(0);
+        if auto_delete_days > 0 {
+            let cutoff = now - auto_delete_days.saturating_mul(86_400);
+            removed += conn
+                .execute(
+                    "DELETE FROM clipboard_items WHERE is_pinned = 0 AND updated_at < ?1",
+                    params![cutoff],
+                )
+                .unwrap_or(0);
+        }
+        removed
+    }
+
+    // ------------------------------------------------------------------ reads
+
+    /// `filter`: None / "all", "pinned", or a category name. `query`: case-insensitive
+    /// text search over the *full* decrypted content (images are never searched).
+    pub fn get_items(
+        &self,
+        limit: usize,
+        query: Option<&str>,
+        filter: Option<&str>,
+    ) -> Result<Vec<ClipboardItem>, String> {
+        self.purge_expired(0);
+        let q = query
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, encrypted_content, content_hash, category, is_pinned, metadata, expires_at, created_at, updated_at
+                 FROM clipboard_items
+                 ORDER BY is_pinned DESC, updated_at DESC, id DESC",
+            )
+            .map_err(sqle)?;
+        let mut rows = stmt.query([]).map_err(sqle)?;
+
+        let mut items: Vec<ClipboardItem> = Vec::new();
+        while let Some(row) = rows.next().map_err(sqle)? {
+            if items.len() >= limit {
+                break;
+            }
+            let cat_str: String = row.get(3).map_err(sqle)?;
+            let category = ContentCategory::parse_category(&cat_str);
+            let is_pinned = row.get::<_, i64>(4).map_err(sqle)? != 0;
+            match filter {
+                None | Some("all") | Some("") => {}
+                Some("pinned") => {
+                    if !is_pinned {
+                        continue;
+                    }
+                }
+                Some(other) => {
+                    if category.as_str() != other {
+                        continue;
+                    }
+                }
+            }
+            let encrypted: String = row.get(1).map_err(sqle)?;
+            // Rows that cannot be decrypted are skipped (never shown or pasted as text).
+            let content = match self.crypto.decrypt(&encrypted) {
+                Ok(c) => c,
+                Err(_) => continue,
+            };
+            if let Some(q) = &q {
+                if category == ContentCategory::Image || !content.to_lowercase().contains(q.as_str()) {
+                    continue;
+                }
+            }
+            let content = if category == ContentCategory::Image {
+                content
+            } else {
+                truncate_preview(content)
+            };
+            items.push(ClipboardItem {
+                id: row.get(0).map_err(sqle)?,
+                content,
+                content_hash: row.get(2).map_err(sqle)?,
+                category,
+                is_pinned,
+                metadata: self.dec_meta(row.get(5).map_err(sqle)?),
+                expires_at: row.get(6).map_err(sqle)?,
+                created_at: row.get(7).map_err(sqle)?,
+                updated_at: row.get(8).map_err(sqle)?,
+            });
+        }
+        Ok(items)
+    }
+
+    /// Full (untruncated) item. For images `content` is the thumbnail data URI.
+    pub fn get_item_by_id(&self, id: i64) -> Result<ClipboardItem, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let (encrypted, hash, cat_str, pinned, meta, expires, created, updated): (
+            String,
+            String,
+            String,
+            i64,
+            Option<String>,
+            Option<i64>,
+            i64,
+            i64,
+        ) = conn
+            .query_row(
+                "SELECT encrypted_content, content_hash, category, is_pinned, metadata, expires_at, created_at, updated_at
+                 FROM clipboard_items WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                    ))
+                },
+            )
+            .map_err(|e| format!("Item not found: {}", e))?;
+        let content = self.crypto.decrypt(&encrypted)?;
+        Ok(ClipboardItem {
+            id,
+            content,
+            content_hash: hash,
+            category: ContentCategory::parse_category(&cat_str),
+            is_pinned: pinned != 0,
+            metadata: self.dec_meta(meta),
+            expires_at: expires,
+            created_at: created,
+            updated_at: updated,
+        })
+    }
+
+    /// Decrypted full-resolution PNG bytes of an image item.
+    pub fn get_image_png(&self, id: i64) -> Result<Vec<u8>, String> {
+        let blob: Vec<u8> = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            conn.query_row(
+                "SELECT data FROM image_blobs WHERE item_id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("Image data not found: {}", e))?
         };
+        self.crypto.decrypt_bytes(&blob)
+    }
+
+    // --------------------------------------------------------------- settings
+
+    fn load_settings_from_db(&self) -> AppSettings {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let res: Result<String, _> = conn.query_row(
             "SELECT value FROM settings WHERE key = 'app_settings'",
             [],
             |row| row.get(0),
         );
         match res {
-            Ok(json) => serde_json::from_str(&json).unwrap_or_default(),
+            Ok(json) => sanitize_settings(serde_json::from_str(&json).unwrap_or_default()),
             Err(_) => AppSettings::default(),
         }
     }
 
+    pub fn get_settings(&self) -> AppSettings {
+        match self.settings.read() {
+            Ok(s) => s.clone(),
+            Err(e) => e.into_inner().clone(),
+        }
+    }
+
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), String> {
-        let json = serde_json::to_string(settings).map_err(|e| e.to_string())?;
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.execute(
-            "INSERT INTO settings (key, value) VALUES ('app_settings', ?1)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![json],
-        )
-        .map_err(|e| e.to_string())?;
+        let clean = sanitize_settings(settings.clone());
+        let json = serde_json::to_string(&clean).map_err(|e| e.to_string())?;
+        {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('app_settings', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![json],
+            )
+            .map_err(sqle)?;
+        }
+        match self.settings.write() {
+            Ok(mut w) => *w = clean,
+            Err(e) => *e.into_inner() = clean,
+        }
         Ok(())
+    }
+}
+
+pub fn sanitize_settings(mut s: AppSettings) -> AppSettings {
+    s.max_history = s.max_history.clamp(50, 20_000);
+    s.auto_burn_seconds = s.auto_burn_seconds.clamp(5, 3_600);
+    s.auto_delete_days = s.auto_delete_days.clamp(0, 3_650);
+    s.excluded_apps = s
+        .excluded_apps
+        .into_iter()
+        .map(|a| a.trim().to_string())
+        .filter(|a| !a.is_empty())
+        .collect();
+    if s.shortcut.trim().is_empty() {
+        s.shortcut = "Alt+V".to_string();
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_db() -> Database {
+        let conn = Connection::open_in_memory().unwrap();
+        Database::with_parts(conn, CryptoManager::from_key([9u8; 32])).unwrap()
+    }
+
+    #[test]
+    fn upsert_dedupes_and_search_is_case_insensitive() {
+        let db = test_db();
+        for _ in 0..2 {
+            db.upsert_item("Hello World", &ContentCategory::Text, None, None, 100)
+                .unwrap();
+        }
+        let all = db.get_items(50, None, None).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(db.get_items(50, Some("hello"), None).unwrap().len(), 1);
+        assert_eq!(db.get_items(50, Some("nope"), None).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn metadata_is_stored_encrypted_not_as_plain_json() {
+        let db = test_db();
+        let meta = r#"{"raw_card":"6037991234567890"}"#;
+        db.upsert_item("6037 9912 3456 7890", &ContentCategory::BankCard, Some(meta), None, 100)
+            .unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            let stored: String = conn
+                .query_row("SELECT metadata FROM clipboard_items", [], |r| r.get(0))
+                .unwrap();
+            assert!(!stored.contains("6037991234567890"));
+            assert!(!stored.starts_with('{'));
+        }
+        let items = db.get_items(10, None, None).unwrap();
+        assert_eq!(items[0].metadata.as_deref(), Some(meta));
+    }
+
+    #[test]
+    fn pinned_items_survive_expiry_and_pinning_clears_it() {
+        let db = test_db();
+        let past = Utc::now().timestamp() - 10;
+        db.upsert_item("123456", &ContentCategory::SensitiveOtp, None, Some(past), 100)
+            .unwrap();
+        db.upsert_item("keep", &ContentCategory::SensitiveOtp, None, Some(past), 100)
+            .unwrap();
+        let id_keep: i64 = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT id FROM clipboard_items ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert!(db.toggle_pin(id_keep).unwrap());
+        assert_eq!(db.purge_expired(0), 1);
+        let left = db.get_items(10, None, None).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].content, "keep");
+    }
+
+    #[test]
+    fn long_text_is_truncated_only_in_list_not_in_full_item() {
+        let db = test_db();
+        let long = "x".repeat(PREVIEW_MAX_CHARS + 500);
+        db.upsert_item(&long, &ContentCategory::Text, None, None, 100).unwrap();
+        let listed = db.get_items(10, None, None).unwrap();
+        assert_eq!(listed[0].content.chars().count(), PREVIEW_MAX_CHARS);
+        let full = db.get_item_by_id(listed[0].id).unwrap();
+        assert_eq!(full.content, long);
+    }
+
+    #[test]
+    fn transform_to_existing_text_reports_duplicate() {
+        let db = test_db();
+        db.upsert_item("a", &ContentCategory::Text, None, None, 100).unwrap();
+        db.upsert_item("b", &ContentCategory::Text, None, None, 100).unwrap();
+        let id_a = db.get_items(10, Some("a"), None).unwrap()[0].id;
+        let err = db
+            .update_item_in_place(id_a, "b", &ContentCategory::Text, None)
+            .unwrap_err();
+        assert_eq!(err, "DUPLICATE");
+    }
+
+    #[test]
+    fn image_blob_roundtrip_and_cascade_delete() {
+        let db = test_db();
+        let raw = vec![200u8; 8 * 8 * 4];
+        let hash = db.image_hash(8, 8, &raw);
+        let p = images::process_rgba(8, 8, raw).unwrap();
+        db.insert_image(&hash, &p.thumb_data_uri, r#"{"width":8,"height":8}"#, &p.png, 100)
+            .unwrap();
+        let item = db.get_items(10, None, Some("image")).unwrap().remove(0);
+        assert!(item.content.starts_with("data:image/jpeg;base64,"));
+        assert_eq!(db.get_image_png(item.id).unwrap(), p.png);
+        assert!(db.touch_hash(&hash));
+        db.delete_item(item.id).unwrap();
+        assert!(db.get_image_png(item.id).is_err());
+    }
+
+    #[test]
+    fn settings_are_sanitized() {
+        let db = test_db();
+        let mut s = AppSettings::default();
+        s.auto_burn_seconds = 0;
+        s.max_history = 1;
+        db.save_settings(&s).unwrap();
+        let got = db.get_settings();
+        assert_eq!(got.auto_burn_seconds, 5);
+        assert_eq!(got.max_history, 50);
     }
 }

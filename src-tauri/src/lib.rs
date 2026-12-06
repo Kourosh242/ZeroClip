@@ -2,15 +2,20 @@ pub mod classifier;
 pub mod clipboard;
 pub mod crypto;
 pub mod db;
+pub mod images;
 pub mod models;
 pub mod persian;
 pub mod updater;
+#[cfg(windows)]
+pub mod winclip;
+#[cfg(windows)]
+mod webview_ctl;
 
-use arboard::Clipboard;
-use crypto::sha256_hex;
+use arboard::{Clipboard, ImageData};
 use db::Database;
-use models::{AppSettings, ClipboardItem};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use models::{AppSettings, BankInfo, ClipboardItem, ContentCategory};
+use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{
@@ -32,11 +37,68 @@ fn current_epoch_ms() -> u64 {
 pub struct AppState {
     pub db: Arc<Database>,
     pub incognito: Arc<AtomicBool>,
-    pub last_internal_hash: Arc<Mutex<String>>,
+    /// Clipboard sequence number produced by ZeroClip's own writes (never re-captured).
+    pub skip_seq: Arc<AtomicU32>,
+    /// Set when the global shortcut could not be registered (e.g. taken by another app).
+    pub shortcut_error: Mutex<Option<String>>,
 }
+
+// ------------------------------------------------------------------ platform shims
+
+#[cfg(windows)]
+fn clipboard_seq() -> u32 {
+    winclip::sequence_number()
+}
+#[cfg(not(windows))]
+fn clipboard_seq() -> u32 {
+    0
+}
+
+#[cfg(windows)]
+fn set_files(paths: &[String]) -> Result<(), String> {
+    winclip::set_file_list(paths)
+}
+#[cfg(not(windows))]
+fn set_files(_paths: &[String]) -> Result<(), String> {
+    Err("Pasting files is only supported on Windows".to_string())
+}
+
+#[cfg(windows)]
+fn set_webview_background(app: &AppHandle, background: bool) {
+    webview_ctl::set_background(app, background);
+}
+#[cfg(not(windows))]
+fn set_webview_background(_app: &AppHandle, _background: bool) {}
+
+fn trim_memory_soon() {
+    #[cfg(windows)]
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        winclip::trim_process_tree();
+    });
+}
+
+#[cfg(windows)]
+fn fatal_error_box(msg: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    let text: Vec<u16> = format!("ZeroClip could not start:\n\n{}", msg)
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let title: Vec<u16> = "ZeroClip".encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
+    }
+}
+#[cfg(not(windows))]
+fn fatal_error_box(_msg: &str) {}
+
+// ------------------------------------------------------------------ window handling
 
 fn show_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
+        // The WebView must be visible/active again BEFORE the window is shown.
+        set_webview_background(app, false);
         let _ = win.unminimize();
         let _ = win.center();
         let _ = win.show();
@@ -46,6 +108,17 @@ fn show_main_window(app: &AppHandle) {
         let _ = win.set_focus();
         let _ = app.emit("window-shown", ());
     }
+}
+
+/// Single place that hides the window: tells React to drop heavy UI state, puts the
+/// WebView into its low-memory mode and trims the working set of ZeroClip + WebView2.
+fn hide_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.hide();
+    }
+    let _ = app.emit("window-hidden", ());
+    set_webview_background(app, true);
+    trim_memory_soon();
 }
 
 fn toggle_spotlight_window(app: &AppHandle) {
@@ -64,39 +137,10 @@ fn toggle_spotlight_window(app: &AppHandle) {
         if !is_visible || is_minimized || !is_focused {
             show_main_window(app);
         } else {
-            let _ = win.hide();
+            hide_main_window(app);
         }
     }
 }
-
-#[cfg(windows)]
-fn start_win32_hotkey_fallback(app: AppHandle) {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_SHIFT,
-    };
-
-    std::thread::spawn(move || {
-        let mut was_pressed = false;
-        loop {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            unsafe {
-                let alt_down = (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0;
-                let v_down = (GetAsyncKeyState(0x56) as u16 & 0x8000) != 0;
-                let ctrl_down = (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0;
-                let shift_down = (GetAsyncKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0;
-
-                let is_pressed = alt_down && v_down && !ctrl_down && !shift_down;
-                if is_pressed && !was_pressed {
-                    toggle_spotlight_window(&app);
-                }
-                was_pressed = is_pressed;
-            }
-        }
-    });
-}
-
-#[cfg(not(windows))]
-fn start_win32_hotkey_fallback(_app: AppHandle) {}
 
 #[cfg(windows)]
 fn simulate_ctrl_v() {
@@ -136,9 +180,75 @@ fn simulate_ctrl_v() {
 #[cfg(not(windows))]
 fn simulate_ctrl_v() {}
 
+// ------------------------------------------------------------------ clipboard writes
+
+/// Writes an item to the Windows clipboard in its *native* format (text, image bitmap,
+/// or file list) and remembers the resulting sequence number so the monitor ignores it.
+fn write_item_to_clipboard(
+    state: &AppState,
+    item: &ClipboardItem,
+    variant: Option<&str>,
+) -> Result<(), String> {
+    match item.category {
+        ContentCategory::Image => {
+            let png = state.db.get_image_png(item.id)?;
+            let (w, h, rgba) = images::decode_png(&png)?;
+            drop(png);
+            let mut cb = Clipboard::new().map_err(|e| format!("Clipboard error: {}", e))?;
+            cb.set_image(ImageData {
+                width: w as usize,
+                height: h as usize,
+                bytes: Cow::Owned(rgba),
+            })
+            .map_err(|e| format!("Failed to set image: {}", e))?;
+        }
+        ContentCategory::Files => {
+            let paths: Vec<String> = item
+                .content
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect();
+            set_files(&paths)?;
+        }
+        _ => {
+            let mut text = item.content.clone();
+            if item.category == ContentCategory::BankCard {
+                if let Some(bank) = item
+                    .metadata
+                    .as_deref()
+                    .and_then(|m| serde_json::from_str::<BankInfo>(m).ok())
+                {
+                    text = if variant == Some("formatted_card") {
+                        bank.formatted_card
+                    } else {
+                        bank.raw_card
+                    };
+                }
+            }
+            let mut cb = Clipboard::new().map_err(|e| format!("Clipboard error: {}", e))?;
+            cb.set_text(text)
+                .map_err(|e| format!("Failed to set text: {}", e))?;
+        }
+    }
+    state.skip_seq.store(clipboard_seq(), Ordering::Relaxed);
+    Ok(())
+}
+
+// ------------------------------------------------------------------ commands
+
 #[tauri::command]
-fn get_items(state: State<'_, AppState>, limit: Option<i64>) -> Result<Vec<ClipboardItem>, String> {
-    state.db.get_items(limit.unwrap_or(200))
+fn get_items(
+    state: State<'_, AppState>,
+    limit: Option<usize>,
+    query: Option<String>,
+    filter: Option<String>,
+) -> Result<Vec<ClipboardItem>, String> {
+    state.db.get_items(
+        limit.unwrap_or(200).clamp(1, 1000),
+        query.as_deref(),
+        filter.as_deref(),
+    )
 }
 
 #[tauri::command]
@@ -157,63 +267,76 @@ fn clear_all(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn panic_wipe(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+fn panic_wipe(state: State<'_, AppState>) -> Result<(), String> {
     state.db.clear_all()?;
     if let Ok(mut cb) = Clipboard::new() {
         let _ = cb.clear();
     }
-    let _ = app.emit("clipboard-updated", ());
+    state.skip_seq.store(clipboard_seq(), Ordering::Relaxed);
+    trim_memory_soon();
     Ok(())
 }
 
+/// Pastes by id: Rust reads and decrypts the item itself, so full-size data never
+/// travels through the WebView. `variant` selects "raw_card" / "formatted_card" for banks.
 #[tauri::command]
-fn paste_item(
+fn paste_item_by_id(
     app: AppHandle,
     state: State<'_, AppState>,
-    content: String,
+    id: i64,
     auto_paste: Option<bool>,
+    variant: Option<String>,
 ) -> Result<(), String> {
-    let hash = sha256_hex(&content);
-    {
-        let mut internal = state
-            .last_internal_hash
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        *internal = hash;
-    }
-
-    let mut cb = Clipboard::new().map_err(|e| e.to_string())?;
-    cb.set_text(content).map_err(|e| e.to_string())?;
-
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.hide();
-    }
-
+    let item = state.db.get_item_by_id(id)?;
+    write_item_to_clipboard(&state, &item, variant.as_deref())?;
+    drop(item);
+    hide_main_window(&app);
     if auto_paste.unwrap_or(true) {
-        std::thread::spawn(|| {
-            simulate_ctrl_v();
-        });
+        std::thread::spawn(simulate_ctrl_v);
     }
     Ok(())
+}
+
+/// Saves the full-resolution image of an item as PNG in Pictures\ZeroClip.
+#[tauri::command]
+fn save_image_by_id(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: i64,
+) -> Result<String, String> {
+    let item = state.db.get_item_by_id(id)?;
+    if item.category != ContentCategory::Image {
+        return Err("This item is not an image".to_string());
+    }
+    let png = state.db.get_image_png(id)?;
+    let base = app
+        .path()
+        .picture_dir()
+        .or_else(|_| app.path().download_dir())
+        .map_err(|e| format!("No Pictures/Downloads folder: {}", e))?;
+    let dir = base.join("ZeroClip");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Cannot create folder: {}", e))?;
+    let name = chrono::Local::now()
+        .format("ZeroClip_%Y%m%d_%H%M%S.png")
+        .to_string();
+    let path = dir.join(name);
+    std::fs::write(&path, &png).map_err(|e| format!("Cannot save image: {}", e))?;
+    Ok(path.to_string_lossy().to_string())
 }
 
 #[tauri::command]
 fn hide_window(app: AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.hide();
-    }
+    hide_main_window(&app);
 }
 
 #[tauri::command]
 fn close_main_window(app: AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.hide();
-    }
+    hide_main_window(&app);
 }
 
 #[tauri::command]
-fn get_settings(state: State<'_, AppState>) -> AppSettings {
-    state.db.get_settings()
+fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
+    Ok(state.db.get_settings())
 }
 
 #[tauri::command]
@@ -221,12 +344,37 @@ fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> Result<()
     state.db.save_settings(&settings)
 }
 
+/// Registers `new_shortcut` first and only then releases `old_shortcut`, so a failed
+/// change (e.g. the combination is taken by another app) never leaves the user without a hotkey.
 #[tauri::command]
-fn update_shortcut(app: AppHandle, old_shortcut: String, new_shortcut: String) -> Result<(), String> {
+fn update_shortcut(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    old_shortcut: String,
+    new_shortcut: String,
+) -> Result<(), String> {
     let gs = app.global_shortcut();
-    let _ = gs.unregister(old_shortcut.as_str());
-    gs.register(new_shortcut.as_str())
-        .map_err(|e| format!("Failed to register shortcut '{}': {}", new_shortcut, e))
+    if old_shortcut != new_shortcut || !gs.is_registered(new_shortcut.as_str()) {
+        gs.register(new_shortcut.as_str())
+            .map_err(|e| format!("Cannot register {}: {}", new_shortcut, e))?;
+    }
+    if old_shortcut != new_shortcut {
+        let _ = gs.unregister(old_shortcut.as_str());
+    }
+    *state
+        .shortcut_error
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    Ok(())
+}
+
+#[tauri::command]
+fn get_shortcut_status(state: State<'_, AppState>) -> Option<String> {
+    state
+        .shortcut_error
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 #[tauri::command]
@@ -242,7 +390,6 @@ fn get_incognito(state: State<'_, AppState>) -> bool {
     state.incognito.load(Ordering::Relaxed)
 }
 
-#[tauri::command]
 fn transform_text(text: String, action: String) -> Result<String, String> {
     match action.as_str() {
         "to_en_digits" | "digits_to_en" => Ok(persian::to_english_digits(&text)),
@@ -267,28 +414,35 @@ fn transform_clipboard_item(
     state: State<'_, AppState>,
 ) -> Result<ClipboardItem, String> {
     let item = state.db.get_item_by_id(id)?;
-    let transformed = transform_text(item.content, action)?;
-    let new_hash = sha256_hex(&transformed);
-
-    // Guard clipboard listener so it never creates a duplicate row
-    {
-        let mut internal = state
-            .last_internal_hash
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        *internal = new_hash.clone();
+    if matches!(item.category, ContentCategory::Image | ContentCategory::Files) {
+        return Err("Text actions are not available for images and files".to_string());
     }
+    let original = item.clone();
+    let transformed = transform_text(item.content, action)?;
+    let (category, metadata) = classifier::classify_text(&transformed);
 
-    let updated = state
+    let result = match state
         .db
-        .update_item_in_place(id, &transformed, &new_hash)?;
+        .update_item_in_place(id, &transformed, &category, metadata.as_deref())
+    {
+        Ok(updated) => updated,
+        // Another item already holds exactly this text: just copy it, leave the list as is.
+        Err(e) if e == "DUPLICATE" => original,
+        Err(e) => return Err(e),
+    };
 
     if let Ok(mut cb) = Clipboard::new() {
-        let _ = cb.set_text(transformed);
+        if cb.set_text(transformed).is_ok() {
+            state.skip_seq.store(clipboard_seq(), Ordering::Relaxed);
+        }
     }
 
-    Ok(updated)
+    let mut out = result;
+    out.content = db::truncate_preview(out.content);
+    Ok(out)
 }
+
+// ------------------------------------------------------------------ app entry
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -301,9 +455,6 @@ pub fn run() {
             Some(vec!["--minimized"]),
         ))
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .plugin(tauri_plugin_process::init())
-        .plugin(tauri_plugin_shell::init())
-        .plugin(tauri_plugin_notification::init())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, _shortcut, event| {
@@ -313,22 +464,49 @@ pub fn run() {
                 })
                 .build(),
         )
+        .on_window_event(|window, event| {
+            // Alt+F4 / taskbar close hides to the tray instead of quitting (clipboard
+            // monitoring keeps running). "Quit ZeroClip" in the tray menu exits.
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                hide_main_window(window.app_handle());
+            }
+        })
         .setup(|app| {
             let app_data_dir = app
                 .path()
                 .app_data_dir()
                 .map_err(|e| format!("Failed to resolve app_data_dir: {}", e))?;
-            let db = Arc::new(Database::init(app_data_dir)?);
+            let db = match Database::init(app_data_dir) {
+                Ok(d) => Arc::new(d),
+                Err(e) => {
+                    fatal_error_box(&e);
+                    return Err(e.into());
+                }
+            };
             let incognito = Arc::new(AtomicBool::new(false));
-            let last_internal_hash = Arc::new(Mutex::new(String::new()));
+            let skip_seq = Arc::new(AtomicU32::new(0));
 
-            // Register default global shortcut (Alt+V) + Win32 fallback
+            app.manage(updater::PendingUpdate::default());
+
+            // Global shortcut: registered through the OS (RegisterHotKey) - no key polling
+            // or hooks. If the combination is taken, the UI tells the user to pick another.
             let settings = db.get_settings();
-            let _ = app.global_shortcut().register(settings.shortcut.as_str());
-            start_win32_hotkey_fallback(app.handle().clone());
+            let shortcut_error = match app.global_shortcut().register(settings.shortcut.as_str()) {
+                Ok(()) => None,
+                Err(e) => Some(format!("{}: {}", settings.shortcut, e)),
+            };
+
+            #[cfg(windows)]
+            {
+                webview_ctl::lockdown(app.handle());
+                // The window starts hidden: keep the WebView in its low-memory mode.
+                webview_ctl::set_background(app.handle(), true);
+            }
+            trim_memory_soon();
 
             // Build System Tray
-            let show_i = MenuItem::with_id(app, "show", "Show ZeroClip (Alt+V)", true, None::<&str>)?;
+            let show_i = MenuItem::with_id(app, "show", "Show ZeroClip", true, None::<&str>)?;
             let incognito_i = MenuItem::with_id(app, "incognito", "Toggle Ghost Mode", true, None::<&str>)?;
             let clear_i = MenuItem::with_id(app, "clear", "Clear History", true, None::<&str>)?;
             let quit_i = MenuItem::with_id(app, "quit", "Quit ZeroClip", true, None::<&str>)?;
@@ -373,13 +551,35 @@ pub fn run() {
                 app.handle().clone(),
                 Arc::clone(&db),
                 Arc::clone(&incognito),
-                Arc::clone(&last_internal_hash),
+                Arc::clone(&skip_seq),
             );
+
+            // Background maintenance: auto-burn (OTP) and optional retention are enforced
+            // by a timer, not only when the window happens to be opened.
+            {
+                let db_purge = Arc::clone(&db);
+                let app_purge = app.handle().clone();
+                std::thread::spawn(move || loop {
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    let days = db_purge.get_settings().auto_delete_days;
+                    let removed = db_purge.purge_expired(days);
+                    if removed > 0 {
+                        let visible = app_purge
+                            .get_webview_window("main")
+                            .and_then(|w| w.is_visible().ok())
+                            .unwrap_or(false);
+                        if visible {
+                            let _ = app_purge.emit("clipboard-updated", ());
+                        }
+                    }
+                });
+            }
 
             app.manage(AppState {
                 db,
                 incognito,
-                last_internal_hash,
+                skip_seq,
+                shortcut_error: Mutex::new(shortcut_error),
             });
             Ok(())
         })
@@ -389,15 +589,16 @@ pub fn run() {
             delete_item,
             clear_all,
             panic_wipe,
-            paste_item,
+            paste_item_by_id,
+            save_image_by_id,
             hide_window,
             close_main_window,
             get_settings,
             save_settings,
             update_shortcut,
+            get_shortcut_status,
             toggle_incognito,
             get_incognito,
-            transform_text,
             transform_clipboard_item,
             updater::check_for_updates_smart,
             updater::download_and_install_update

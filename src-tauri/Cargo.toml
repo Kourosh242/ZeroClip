@@ -1,6 +1,6 @@
 [package]
 name = "zeroclip"
-version = "1.3.0"
+version = "1.4.0"
 description = "Ultra-fast, zero-bloat, AES-256 encrypted Clipboard Manager for Windows 10/11"
 authors = ["Kourosh242"]
 edition = "2021"
@@ -8,6 +8,15 @@ edition = "2021"
 [lib]
 name = "zeroclip_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+default = ["webview-suspend"]
+# Suspend-like low-memory mode for WebView2 while the window is hidden
+# (ICoreWebView2_19::SetMemoryUsageTargetLevel + Settings3). Needs the `webview2-com`
+# and `windows` versions below to match the ones used by your resolved `tauri`/`wry`
+# (check with `cargo tree -i webview2-com`). Build with `--no-default-features`
+# to disable it without touching the rest of the app.
+webview-suspend = ["dep:webview2-com", "dep:windows"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -17,13 +26,9 @@ tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-autostart = "2"
 tauri-plugin-updater = "2"
-tauri-plugin-process = "2"
 tauri-plugin-single-instance = "2"
-tauri-plugin-shell = "2"
-tauri-plugin-notification = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["full"] }
 arboard = "3.4"
 rusqlite = { version = "0.32", features = ["bundled"] }
 aes-gcm = "0.10"
@@ -31,12 +36,11 @@ rand = "0.8"
 sha2 = "0.10"
 base64 = "0.22"
 zeroize = { version = "1.8", features = ["derive"] }
-keyring = "3"
+keyring = { version = "3", features = ["windows-native"] }
 regex = "1"
 chrono = { version = "0.4", features = ["serde"] }
-image = { version = "0.25", default-features = false, features = ["png", "webp"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 md-5 = "0.10"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 semver = "1.0"
 
 [target.'cfg(windows)'.dependencies]
@@ -45,8 +49,13 @@ windows-sys = { version = "0.59", features = [
   "Win32_UI_WindowsAndMessaging",
   "Win32_Foundation",
   "Win32_System_Threading",
-  "Win32_System_ProcessStatus"
+  "Win32_System_ProcessStatus",
+  "Win32_System_DataExchange",
+  "Win32_System_Memory",
+  "Win32_System_Diagnostics_ToolHelp"
 ] }
+webview2-com = { version = "0.38", optional = true }
+windows = { version = "0.61", optional = true }
 
 [profile.release]
 panic = "abort"

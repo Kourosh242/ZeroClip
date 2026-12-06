@@ -54,6 +54,12 @@ pub fn fix_keyboard_layout(input: &str) -> String {
         ('Z', 'ك'), ('X', 'ٓ'), ('C', 'ژ'), ('V', 'ٰ'), ('B', '‌'), ('N', 'ٔ'), ('M', 'ء'),
     ];
 
+    // Nothing to convert when there are no letters at all (digits / punctuation only,
+    // e.g. "12,345.50" must not become "12و345.50").
+    if !input.chars().any(|c| c.is_alphabetic()) {
+        return input.to_string();
+    }
+
     let is_mostly_ascii = input.chars().filter(|c| c.is_ascii_alphabetic()).count()
         >= input.chars().filter(|c| !c.is_ascii() && !c.is_whitespace()).count();
 
@@ -150,4 +156,19 @@ pub fn hash_md5(input: &str) -> String {
         .iter()
         .map(|b| format!("{:02x}", b))
         .collect()
+}
+
+#[cfg(test)]
+mod keyboard_tests {
+    use super::*;
+
+    #[test]
+    fn digits_and_punctuation_are_untouched() {
+        assert_eq!(fix_keyboard_layout("12,345.50"), "12,345.50");
+    }
+
+    #[test]
+    fn latin_typed_on_persian_layout_is_converted() {
+        assert_eq!(fix_keyboard_layout("sghl"), "سلام");
+    }
 }
