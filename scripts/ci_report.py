@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """TEMPORARY CI helper (removed before the v1.4.0 merge).
 
-Collects cargo output on the Windows runner and publishes it to channels the
+Collects cargo/tauri output on the runner and publishes it to channels the
 maintainer can read without the Actions log archive:
 
-1. a commit comment with compiler errors + test results (bounded),
+1. a commit comment with compiler errors + test results (bounded by GitHub),
 2. check-run annotations for the most important errors,
-3. the full raw log as a file on the `ci-logs` branch (via the contents API).
+3. the full raw log as a file on the `ci-logs` branch (contents API).
 
-No secrets are read; the build has none.
+No secrets are read; builds triggered with this script have no secrets.
 """
 import base64
 import json
@@ -24,9 +24,10 @@ RUN_URL = os.environ.get("RUN_URL", "")
 TMP = os.environ.get("RUNNER_TEMP", ".")
 LOGDIR = os.path.join(TMP, "ci")
 
-NAMES = ["check", "clippy", "test", "tree-webview2-com", "tree-windows"]
+NAMES = [n for n in (os.environ.get("REPORT_LOGS") or "check,clippy,test").split(",") if n]
 
 ERROR_RE = re.compile(r"^(error(\[[A-Za-z0-9_]+\])?|warning(\[[^\]]+\])?):")
+SKIP_RE = re.compile(r"could not compile|build failed, waiting|aborting due to|\d+ warnings? emitted")
 TEST_LINE_RE = re.compile(r"^test .+ \.\.\. (ok|FAILED|ignored)$")
 
 
@@ -65,23 +66,30 @@ def api(method, path, payload=None):
 
 
 def extract_errors(text):
+    """Returns [(level, block_text)] with a hard size cap on the whole result."""
     if not text:
         return []
     lines = text.splitlines()
     blocks = []
-    seen = set()
+    seen = {}
+    total = 0
     i = 0
     while i < len(lines):
         stripped = lines[i].strip()
-        if ERROR_RE.match(stripped) and "generated" not in stripped and "could not compile" not in stripped:
-            key = stripped
-            if key in seen:
-                i += 1
-                continue
-            seen.add(key)
-            block = lines[i : i + 8]
-            blocks.append("\n".join(block))
-            i += 4
+        if stripped in seen:
+            i += 1
+            continue
+        match = ERROR_RE.match(stripped)
+        if match and not SKIP_RE.search(stripped):
+            seen[stripped] = True
+            block = "\n".join(lines[i : i + 10])
+            total += len(block)
+            if total > 120_000:
+                blocks.append(("error", "(more diagnostics omitted - see ci-logs branch)"))
+                break
+            level = "error" if stripped.startswith("error") else "warning"
+            blocks.append((level, block))
+            i += 6
         else:
             i += 1
     return blocks
@@ -106,57 +114,44 @@ def extract_tests(text):
     return keep
 
 
-def annotate(title, body):
+def annotate(name, level, body):
     body = body.replace("%", "%25").replace("\r", "").replace("\n", "%0A")
-    print("::error title=%s::%s" % (title, body[:3900]))
+    print("::%s title=cargo %s::%s" % (level, name, body[:3900]))
 
 
 def main():
     logs = {name: read(name) for name in NAMES}
     errors = {}
     tests = []
-    for name in ("check", "clippy", "test"):
+    for name in NAMES:
         text = logs.get(name)
         if text is None:
-            errors[name] = ["(no log produced - the step probably crashed before writing it)"]
+            errors[name] = [("error", "(no log produced - the step probably crashed before writing it)")]
             continue
         errors[name] = extract_errors(text)
         if name == "test":
             tests = extract_tests(text)
 
     parts = ["### CI report", "run: " + RUN_URL, "commit: `" + SHA + "`", ""]
-    for name in ("check", "clippy", "test"):
+    for name in NAMES:
         blocks = errors[name]
-        parts.append("#### cargo %s - %d diagnostic block(s)" % (name, len(blocks)))
+        parts.append("#### %s - %d diagnostic block(s)" % (name, len(blocks)))
         if not blocks:
-            text = logs.get(name)
-            parts.append("no errors/warnings found" if text else "log missing")
-        for block in blocks[:40]:
+            parts.append("no errors/warnings found")
+        for level, block in blocks[:60]:
             parts.append("```\n" + block + "\n```")
         parts.append("")
 
     if tests:
-        parts.append("#### cargo test summary")
-        parts.append("```\n" + "\n".join(tests[:200]) + "\n```")
-
-    trees = []
-    for name in ("tree-webview2-com", "tree-windows"):
-        text = logs.get(name)
-        if text:
-            trees.append("#### cargo " + name.replace("tree-", "tree -i "))
-            trees.append("```\n" + "\n".join(text.splitlines()[:40]) + "\n```")
-    if trees:
-        parts.extend(trees)
+        parts.append("#### test summary")
+        parts.append("```\n" + "\n".join(tests[:300]) + "\n```")
 
     message = "\n".join(parts)
-    if len(message) > 60000:
-        message = message[:60000] + "\n\n(truncated, full log on ci-logs branch)"
-
     api("POST", "/repos/%s/commits/%s/comments" % (REPO, SHA), {"body": message})
 
-    for name in ("check", "clippy", "test"):
-        for block in errors[name][:3]:
-            annotate("cargo " + name, block)
+    for name in NAMES:
+        for level, block in errors[name][:3]:
+            annotate(name, level, block)
 
     full = []
     for name in NAMES:
@@ -171,15 +166,8 @@ def main():
 
     status, _ = api("GET", "/repos/%s/git/ref/heads/ci-logs" % REPO)
     if status == 404:
-        api(
-            "POST",
-            "/repos/%s/git/refs" % REPO,
-            {"ref": "refs/heads/ci-logs", "sha": SHA},
-        )
-    status, body = api(
-        "GET",
-        "/repos/%s/contents/%s?ref=ci-logs" % (REPO, file_path),
-    )
+        api("POST", "/repos/%s/git/refs" % REPO, {"ref": "refs/heads/ci-logs", "sha": SHA})
+    status, body = api("GET", "/repos/%s/contents/%s?ref=ci-logs" % (REPO, file_path))
     existing = None
     if status == 200:
         existing = json.loads(body).get("sha")
