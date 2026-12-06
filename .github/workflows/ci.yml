@@ -1,40 +1,59 @@
-name: CI
-
-on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
-
-jobs:
-  check:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: npm
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Rust Cache
-        uses: swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-
-      - name: Install frontend dependencies
-        run: npm ci
-
-      - name: Build frontend
-        run: npm run build
-
-      - name: Cargo check, clippy & tests
-        working-directory: src-tauri
-        run: |
-          cargo check --all-targets
-          cargo clippy --all-targets
-          cargo test
+{
+  "name": "CI",
+  "on": {
+    "push": {
+      "branches": ["main"]
+    },
+    "pull_request": {
+      "branches": ["main"]
+    }
+  },
+  "permissions": {
+    "contents": "write",
+    "issues": "write",
+    "checks": "write"
+  },
+  "jobs": {
+    "check": {
+      "runs-on": "windows-latest",
+      "steps": [
+        {
+          "uses": "actions/checkout@v4"
+        },
+        {
+          "name": "Setup Node.js",
+          "uses": "actions/setup-node@v4",
+          "with": {
+            "node-version": "20",
+            "cache": "npm"
+          }
+        },
+        {
+          "name": "Install Rust",
+          "uses": "dtolnay/rust-toolchain@stable"
+        },
+        {
+          "name": "Rust Cache",
+          "uses": "swatinem/rust-cache@v2",
+          "with": {
+            "workspaces": "src-tauri"
+          }
+        },
+        {
+          "name": "Install frontend dependencies",
+          "run": "npm ci"
+        },
+        {
+          "name": "Build frontend",
+          "run": "npm run build"
+        },
+        {
+          "name": "Cargo check, clippy & tests",
+          "shell": "bash",
+          "working-directory": "src-tauri",
+          "run": "set +e\nexport CARGO_TERM_COLOR=never\nLOG=\"$RUNNER_TEMP/ci\"\nmkdir -p \"$LOG\"\ncargo tree -i webview2-com > \"$LOG/tree-webview2-com.log\" 2>&1\necho \"exit=$?\" >> \"$LOG/tree-webview2-com.log\"\ncargo tree -i windows > \"$LOG/tree-windows.log\" 2>&1\necho \"exit=$?\" >> \"$LOG/tree-windows.log\"\ncargo check --all-targets --message-format=short > \"$LOG/check.log\" 2>&1\necho \"exit=$?\" >> \"$LOG/check.log\"\ncargo clippy --all-targets --message-format=short > \"$LOG/clippy.log\" 2>&1\necho \"exit=$?\" >> \"$LOG/clippy.log\"\ncargo test > \"$LOG/test.log\" 2>&1\necho \"exit=$?\" >> \"$LOG/test.log\"\ncd ..\npython scripts/ci_report.py\n"
+        }
+      ]
+    }
+  }
+}

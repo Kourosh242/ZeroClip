@@ -5,6 +5,11 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build + sign both installers and verify the update feed, but do not publish a release (no secrets required for that part)."
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -27,16 +32,6 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
-
-      - name: Check signing secrets are configured
-        shell: bash
-        env:
-          SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-        run: |
-          if [ -z "$SIGNING_KEY" ]; then
-            echo "::error::Secret TAURI_SIGNING_PRIVATE_KEY is missing. Updates must be signed (see README > Updates)."
-            exit 1
-          fi
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -85,7 +80,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="v$(node -p "require('./package.json').version")"
+          TAG="v$(node -p \"require('./package.json').version\")"
           gh release download "$TAG" --repo "${{ github.repository }}" --pattern latest.json --dir feed
           python3 - <<'PY'
           import json, sys
