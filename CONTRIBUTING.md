@@ -16,5 +16,12 @@ Thank you for your interest in contributing to **ZeroClip**!
    ```
 
 ## Pull Request Guidelines
-- Ensure `npm run build` and `cargo clippy --all-targets` and `cargo test` pass (this is what CI runs).
-- Never commit secrets, `.db` files, or signing keys.
+- CI (`.github/workflows/ci.yml`, `windows-latest`) runs exactly:
+  `npm ci`, `npm run build`, `cargo check --all-targets --locked`,
+  `cargo clippy --all-targets --locked`, `cargo test --locked`, and
+  `npx tauri build --no-bundle`. Make all of them pass locally first.
+- `src-tauri/Cargo.lock` **is** committed. If a dependency changes, regenerate it with
+  `cargo update -p <crate>` and commit the result.
+- Runtime behaviour is not covered by CI; when you touch clipboard, hotkey, window or
+  updater code, say in the PR which items of `docs/TESTING.md` you ran on Windows.
+- Never commit secrets, `.db` files or signing keys. (`Cargo.lock` *is* committed on purpose.)
