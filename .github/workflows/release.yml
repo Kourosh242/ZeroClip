@@ -30,19 +30,20 @@ jobs:
 
       - name: Check signing secrets are configured and match
         shell: bash
+        # Same variable names the bundler uses, so the signer picks them up.
         env:
-          SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          SIGNING_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           fail() { echo "::error::$1"; exit 1; }
-          [ -n "$SIGNING_KEY" ] || fail "Secret TAURI_SIGNING_PRIVATE_KEY is missing (see README > Updates)."
-          # A key without a password is fine; a password that does not match the
-          # key is not: fail here in seconds instead of after a 10 minute build.
+          [ -n "$TAURI_SIGNING_PRIVATE_KEY" ] || fail "Secret TAURI_SIGNING_PRIVATE_KEY is missing (see README > Updates)."
+          # A missing key or a password that does not match it is caught here in
+          # seconds instead of after a 10 minute build. Nothing is printed but
+          # the reason; the key never reaches the build log.
           printf 'zeroclip signing secret check\n' > "$RUNNER_TEMP/probe.bin"
           if ! npx --yes @tauri-apps/cli@2 signer sign "$RUNNER_TEMP/probe.bin" >/dev/null 2>"$RUNNER_TEMP/sign.err"; then
-            # Only the reason is printed: never the key or the password.
-            REASON=$(grep -iE 'wrong password|failed to decode|error' "$RUNNER_TEMP/sign.err" | head -n 3 | tr '\n' ' ')
-            fail "Signing secrets are unusable: ${REASON:-see the signer output}. Re-paste the two secrets (no spaces or trailing newlines)."
+            REASON=$(grep -iE 'wrong password|unable to find|failed to decode|error' "$RUNNER_TEMP/sign.err" | head -n 2 | tr '\n' ' ')
+            fail "Signing secrets are unusable: ${REASON:-see the signer output}. Re-paste both secrets (whole key, and the password with its trailing '=')."
           fi
           echo "Signing key and password match."
 
