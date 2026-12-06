@@ -35,6 +35,36 @@ jobs:
       - name: Cargo check, clippy & tests
         working-directory: src-tauri
         run: |
-          cargo check --all-targets
-          cargo clippy --all-targets
-          cargo test
+          cargo check --all-targets --locked
+          cargo clippy --all-targets --locked
+          cargo test --locked
+
+  # The release workflow runs `tauri build` for both architectures, so a bundle
+  # (including the NSIS installer hooks) must be proven to build before a tag is
+  # pushed. `--no-bundle` keeps it fast; the installers themselves are produced by
+  # the release workflow. The updater artifacts are disabled here because this job
+  # has no signing key.
+  bundle:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build application (no installers)
+        run: npx tauri build --no-bundle

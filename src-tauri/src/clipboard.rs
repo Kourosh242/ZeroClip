@@ -127,21 +127,10 @@ fn capture(
     use crate::winclip;
     use chrono::Utc;
 
-    // 1. Files copied in Explorer (CF_HDROP)
-    if let Some(files) = winclip::read_file_list() {
-        let joined = files.join("\n");
-        let meta = serde_json::json!({ "count": files.len() }).to_string();
-        return match db.upsert_item(
-            &joined,
-            &ContentCategory::Files,
-            Some(&meta),
-            None,
-            settings.max_history,
-        ) {
-            Ok(()) => Captured::Stored,
-            Err(_) => Captured::Nothing,
-        };
-    }
+    // 1. Files copied in Explorer (CF_HDROP). Windows also puts a thumbnail and
+    //    the file name on the clipboard for an image file; the user chose "image
+    //    wins", so the file list is only captured when there is no bitmap.
+    let file_list = winclip::read_file_list();
 
     // 2. Text
     if let Ok(text) = cb.get_text() {
@@ -190,6 +179,22 @@ fn capture(
         // All pixel buffers are dropped here; give the pages back to Windows.
         winclip::trim_working_set();
         return result;
+    }
+
+    // 4. Files (only reached when the clipboard holds no readable bitmap).
+    if let Some(files) = file_list {
+        let joined = files.join("\n");
+        let meta = serde_json::json!({ "count": files.len() }).to_string();
+        return match db.upsert_item(
+            &joined,
+            &ContentCategory::Files,
+            Some(&meta),
+            None,
+            settings.max_history,
+        ) {
+            Ok(()) => Captured::Stored,
+            Err(_) => Captured::Nothing,
+        };
     }
 
     Captured::Nothing

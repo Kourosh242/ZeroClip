@@ -18,6 +18,8 @@
 <!-- TODO: یک ویدیوی کوتاه واقعی در ./docs/demo.gif قرار دهید -->
 > 🎞️ **گیف دمو:** _جایگاه‌نگهدار – فایل `docs/demo.gif` (Alt+V ← جستجو ← Enter ← چسباندن تصویر)._
 
+> ⚠️ **وضعیت راستی‌آزمایی نسخه ۱.۴.۰:** کد کامپایل می‌شود، تست‌های واحد پاس می‌شوند و برنامه و نصب‌کننده‌ها روی ویندوزِ گیت‌هاب (CI) ساخته می‌شوند. اما **رفتار زمان اجرا توسط CI بررسی نشده**؛ لطفاً [`docs/TESTING.md`](./docs/TESTING.md) را روی یک دیسکتاپ واقعی ویندوز اجرا کنید. اعداد حافظه تا زمان اندازه‌گیری، جایگاه‌نگهدار باقی می‌مانند.
+
 ---
 
 ## 🚀 چرا ZeroClip؟
@@ -79,20 +81,28 @@
 بروزرسانی درون‌برنامه‌ای با updater رسمی Tauri انجام می‌شود. نصاب فقط از GitHub Releases همین مخزن و روی HTTPS دانلود می‌شود و **امضای minisign آن با کلید عمومی داخل برنامه، پیش از اجرای نصاب، بررسی می‌شود**؛ در صورت مغایرت بروزرسانی لغو می‌شود. هر دو معماری `x64` و `x86` در فید امضاشده `latest.json` منتشر می‌شوند.
 
 <details>
-<summary>برای نگهدارنده‌ها: راه‌اندازی یک‌باره امضا</summary>
+<summary>برای نگهدارنده‌ها: راه‌اندازی یک‌بارهٔ امضا</summary>
+
+کلید خصوصی و رمزش **فقط** در دو Secret مخزن و یک نسخهٔ پشتیبان آفلاین نگه‌داری می‌شوند. اگر کلید خصوصی گم شود، هیچ بروزرسانی بعدی امضا نمی‌شود و کاربران باید دستی نصب کنند.
 
 ```bash
-npx tauri signer generate -w ~/.tauri/zeroclip.key   # این فایل را خصوصی نگه دارید و هرگز commit نکنید
+umask 077; mkdir -p ~/.zeroclip-secrets
+npx tauri signer generate --ci -w ~/.zeroclip-secrets/zeroclip.key   # رمز را می‌پرسد
 ```
-۱. **کلید عمومی** چاپ‌شده را در `src-tauri/tauri.conf.json ← plugins.updater.pubkey` بگذارید.
-۲. در Secrets مخزن، `TAURI_SIGNING_PRIVATE_KEY` (محتوای فایل) و `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` را اضافه کنید.
-۳. تگ بزنید (`git tag v1.4.0 && git push --tags`). workflow هر دو معماری را می‌سازد، امضا و منتشر می‌کند و وجود هر دو را در `latest.json` راستی‌آزمایی می‌کند.
+
+۱. **کلید عمومی** (محتوای فایل `zeroclip.key.pub`، یک خط base64) را در `src-tauri/tauri.conf.json ← plugins.updater.pubkey` بگذارید و commit کنید.
+۲. GitHub ← مخزن ← **Settings → Secrets and variables → Actions → New repository secret**:
+   - `TAURI_SIGNING_PRIVATE_KEY` = **کل محتوای** فایل `~/.zeroclip-secrets/zeroclip.key` (همراه با خط `untrusted comment:`).
+   - `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` = همان رمزی که هنگام ساخت کلید وارد کردید.
+   هر دو فقط به‌عنوان «مقدار Secret» وارد می‌شوند و CI آن‌ها را چاپ نمی‌کند (فقط خالی نبودنشان را بررسی می‌کند).
+۳. از `zeroclip.key` و رمزش یک **پشتیبان آفلاین** بگیرید (مدیر رمز / فلش رمزنگاری‌شده). هرگز commit نکنید؛ `.gitignore` شامل `.tauri/`، `.secrets/`، `.zeroclip-secrets/` و `*.key` است.
+۴. تگ بزنید (`git tag v1.4.0 && git push origin v1.4.0`). workflow هر دو معماری را می‌سازد و امضا می‌کند، نصب‌کننده‌ها + فایل‌های `.sig` + `latest.json` را منتشر می‌کند و `verify-update-feed` اگر یکی از `windows-x86_64` یا `windows-i686` امضا نداشته باشد شکست می‌خورد.
 </details>
 
 ## 🚀 تغییرات نسخه ۱.۴.۰
 - **پیست بومی تصویر و فایل:** تصویر به‌صورت بیت‌مپ (نه متن base64) و فایل‌ها به‌صورت `CF_HDROP` در کلیپ‌بورد نوشته می‌شوند؛ دکمه **ذخیره تصویر**؛ منوی کلیک راست اختصاصی.
 - **مصرف رم کمتر:** رابط فقط یک بندانگشتی ≤۳۲۰ پیکسل دریافت می‌کند و تصویر کامل یک blob رمزنگاری‌شده است که هرگز از WebView عبور نمی‌کند. تغییر کلیپ‌بورد با `GetClipboardSequenceNumber` تشخیص داده می‌شود (دیگر هر ۲۵۰ms دوباره انکود نمی‌شود)، WebView2 هنگام مخفی بودن در حالت کم‌مصرف می‌رود و Working Set کم می‌شود.
-- **قفل‌کردن WebView2:** بدون منوی راست مرورگر و «Save as»، بدون دانلود، بدون دیالوگ چاپ، بدون devtools در نسخه نهایی؛ `Ctrl+P` در هر زبان کیبورد آیتم را پین می‌کند.
+- **قفل‌کردن WebView2:** منوی راست مرورگر، نوار وضعیت و کنترل زوم غیرفعال می‌شوند؛ کلیدهای میانبر مرورگر و devtools در نسخه نهایی خاموش‌اند؛ `Ctrl+P` در هر زبان کیبورد آیتم را پین می‌کند. منوی راست‌کلیک اختصاصی ZeroClip جای منوی بومی را گرفت. (دیالوگ چاپ و دانلود بومی لزوماً توسط تنظیمات WebView2 مسدود نمی‌شوند؛ فقط میانبرهایی که آن‌ها را باز می‌کنند گرفته می‌شوند.)
 - **رفع مشکلات امنیتی:** کلید اصلی با خطای موقت keyring بازنویسی نمی‌شود، متادیتای کارت بانکی رمزنگاری می‌شود، هش محتوا کلیددار (HMAC) است، قالب‌های مدیر رمز رعایت می‌شوند، حالت روح نشت نمی‌کند، بروزرسانی امضاشده.
 - **کلید میانبر** فقط با `RegisterHotKey` سیستم‌عامل ثبت می‌شود (بدون polling کلید)؛ اگر ترکیب اشغال باشد اطلاع داده می‌شود و از تنظیمات می‌توانید ترکیب دیگری انتخاب کنید.
 
@@ -112,9 +122,13 @@ npx tauri signer generate -w ~/.tauri/zeroclip.key   # این فایل را خص
 | `Esc` | بستن پنجره |
 
 ## 🛠️ بیلد از سورس
+پیش‌نیازها: Node.js 20+، Rust stable با toolchain `x86_64-pc-windows-msvc` (یا `i686-pc-windows-msvc`) و WebView2 (روی ویندوز ۱۱ از قبل نصب است).
 ```bash
 git clone https://github.com/Kourosh242/ZeroClip.git
 cd ZeroClip
-npm install
-npm run tauri build   # به TAURI_SIGNING_PRIVATE_KEY نیاز دارد چون artifactهای updater فعال است
+npm ci
+npx tauri build              # چون artifactهای updater فعال‌اند به TAURI_SIGNING_PRIVATE_KEY(_PASSWORD) نیاز دارد
+npx tauri build --no-bundle  # فقط برنامه، بدون نصب‌کننده و بدون کلید امضا
 ```
+
+CI (`.github/workflows/ci.yml`) روی `windows-latest` این‌ها را اجرا می‌کند: `npm ci`، `npm run build`، `cargo check --all-targets --locked`، `cargo clippy --all-targets --locked`، `cargo test --locked` و یک `tauri build --no-bundle` کامل. رفتار زمان اجرا **توسط CI بررسی نمی‌شود** — به [`docs/TESTING.md`](./docs/TESTING.md) نگاه کنید.

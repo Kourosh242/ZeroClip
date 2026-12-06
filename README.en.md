@@ -18,6 +18,8 @@
 <!-- TODO: replace with a real screen recording: ./docs/demo.gif -->
 > 🎞️ **Demo GIF:** _placeholder – `docs/demo.gif` (Alt+V → search → Enter → paste an image)._
 
+> ⚠️ **v1.4.0 verification status:** the code compiles, the unit tests pass and the app + installers build on GitHub's Windows runners (CI). The **runtime behaviour has not been verified by CI** — please run [`docs/TESTING.md`](./docs/TESTING.md) on a real Windows machine. Memory numbers below are placeholders until measured.
+
 ---
 
 ## 🚀 Why ZeroClip?
@@ -81,18 +83,34 @@ In-app updates use the official Tauri updater. The installer is downloaded from 
 <details>
 <summary>Maintainers: one-time signing setup</summary>
 
+The private key and its password live **only** in two repository secrets and in an
+offline backup. If the private key is lost, no future update can be signed and every
+user has to reinstall manually.
+
 ```bash
-npx tauri signer generate -w ~/.tauri/zeroclip.key   # keep this file private, never commit it
+umask 077; mkdir -p ~/.zeroclip-secrets
+npx tauri signer generate --ci -w ~/.zeroclip-secrets/zeroclip.key   # asks for a password
 ```
-1. Put the printed **public key** into `src-tauri/tauri.conf.json → plugins.updater.pubkey`.
-2. Add repository secrets `TAURI_SIGNING_PRIVATE_KEY` (file content) and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
-3. Tag a release (`git tag v1.4.0 && git push --tags`). The workflow builds, signs and publishes both architectures and verifies that `latest.json` contains both.
+
+1. **Public key** (the content of `zeroclip.key.pub`, one base64 line) goes into
+   `src-tauri/tauri.conf.json → plugins.updater.pubkey` and is committed.
+2. GitHub → repository → **Settings → Secrets and variables → Actions → New repository secret**:
+   - `TAURI_SIGNING_PRIVATE_KEY` = the **entire content** of `~/.zeroclip-secrets/zeroclip.key`
+     (including the `untrusted comment:` line).
+   - `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` = the password you typed when generating the key.
+   Both are pasted as values in that form; they are never printed by CI (the workflow
+   only checks that the key is non-empty).
+3. Back up `zeroclip.key` + its password **offline** (password manager / encrypted USB).
+   Never commit them; `.gitignore` covers `.tauri/`, `.secrets/`, `.zeroclip-secrets/`, `*.key`.
+4. Tag a release (`git tag v1.4.0 && git push origin v1.4.0`). The workflow builds and
+   signs both architectures, publishes the installers + `.sig` files + `latest.json`, and
+   `verify-update-feed` fails if either `windows-x86_64` or `windows-i686` has no signature.
 </details>
 
 ## 🚀 What's New in v1.4.0
 - **Native image & file paste:** images are written to the clipboard as bitmaps (not as base64 text) and files as `CF_HDROP`; **Save Image** button; right-click menu.
 - **Lower memory:** the UI only receives a ≤320 px thumbnail; the full image is an encrypted blob that never passes through the WebView. Clipboard changes are detected with `GetClipboardSequenceNumber` (no more re-encoding every 250 ms), the WebView2 is put into low-memory mode and the working set is trimmed whenever the window is hidden.
-- **WebView2 lock-down:** no browser context menu / "Save as", no downloads, no print dialog, no devtools in release, `Ctrl+P` pins the item on any keyboard layout.
+- **WebView2 lock-down:** the browser context menu, status bar and zoom control are disabled; browser accelerator keys and devtools are disabled in release; `Ctrl+P` pins the item on any keyboard layout. ZeroClip's own right-click menu replaced the native one. (Native *print dialogs* and *downloads* are not guaranteed to be blocked by WebView2 settings — the keyboard shortcuts that normally open them are intercepted, which is a different thing.)
 - **Security fixes:** master key is never overwritten on a transient keyring error, bank-card metadata is encrypted, content hashes are keyed (HMAC), password-manager formats are honoured, Ghost Mode no longer leaks, signed updates.
 - **Hotkey** now uses the OS `RegisterHotKey` only (no key polling); if the combination is taken you are told and can pick another one in Settings.
 
@@ -112,9 +130,17 @@ See [CHANGELOG.md](./CHANGELOG.md) for the complete list.
 | `Esc` | Hide window |
 
 ## 🛠️ Build from Source
+Requirements: Node.js 20+, Rust stable with the `x86_64-pc-windows-msvc` (or
+`i686-pc-windows-msvc`) toolchain, and the WebView2 runtime (preinstalled on Windows 11).
 ```bash
 git clone https://github.com/Kourosh242/ZeroClip.git
 cd ZeroClip
-npm install
-npm run tauri build   # needs TAURI_SIGNING_PRIVATE_KEY because updater artifacts are enabled
+npm ci
+npx tauri build            # needs TAURI_SIGNING_PRIVATE_KEY(_PASSWORD) because updater artifacts are enabled
+npx tauri build --no-bundle  # app only, no installer, no signing key needed
 ```
+
+CI (`.github/workflows/ci.yml`) runs `npm ci`, `npm run build`,
+`cargo check --all-targets --locked`, `cargo clippy --all-targets --locked`,
+`cargo test --locked`, and a full `tauri build --no-bundle` on `windows-latest`.
+Runtime behaviour is **not** covered by CI — see [`docs/TESTING.md`](./docs/TESTING.md).

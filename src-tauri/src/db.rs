@@ -242,6 +242,17 @@ impl Database {
     // ----------------------------------------------------------------- writes
 
     fn prune(conn: &Connection, max_history: i64) {
+        // Both statements touch the same set of rows (unpinned, older than the limit).
+        // Pinned rows and the blobs of pinned images are never removed.
+        conn.execute(
+            "DELETE FROM image_blobs WHERE item_id IN (
+                SELECT id FROM clipboard_items WHERE is_pinned = 0 AND id NOT IN (
+                    SELECT id FROM clipboard_items WHERE is_pinned = 0 ORDER BY updated_at DESC, id DESC LIMIT ?1
+                )
+            )",
+            params![max_history.max(1)],
+        )
+        .ok();
         conn.execute(
             "DELETE FROM clipboard_items WHERE is_pinned = 0 AND id NOT IN (
                 SELECT id FROM clipboard_items WHERE is_pinned = 0 ORDER BY updated_at DESC, id DESC LIMIT ?1
@@ -716,6 +727,28 @@ mod tests {
         assert!(db.touch_hash(&hash));
         db.delete_item(item.id).unwrap();
         assert!(db.get_image_png(item.id).is_err());
+    }
+
+    #[test]
+    fn pruned_unpinned_images_lose_their_blob_but_pinned_ones_stay() {
+        let db = test_db();
+        let raw = vec![7u8; 4 * 4 * 4];
+        let hash = db.image_hash(4, 4, &raw);
+        let p = images::process_rgba(4, 4, raw).unwrap();
+        db.insert_image(&hash, &p.thumb_data_uri, r#"{"width":4,"height":4}"#, &p.png, 1)
+            .unwrap();
+        let keep = db.get_items(10, None, Some("image")).unwrap().remove(0);
+        db.toggle_pin(keep.id).unwrap();
+
+        // Two more inserts with max_history = 1 must not evict the pinned image.
+        for text in ["x", "y"] {
+            db.upsert_item(text, &ContentCategory::Text, None, None, 1)
+                .unwrap();
+        }
+        let items = db.get_items(10, None, None).unwrap();
+        assert_eq!(items.len(), 2, "pinned image + newest text item");
+        assert!(items.iter().any(|i| i.id == keep.id && i.is_pinned));
+        assert_eq!(db.get_image_png(keep.id).unwrap(), p.png);
     }
 
     #[test]

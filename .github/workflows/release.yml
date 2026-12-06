@@ -85,7 +85,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="v$(node -p "require('./package.json').version")"
+          TAG="v$(node -p \"require('./package.json').version\")"
           gh release download "$TAG" --repo "${{ github.repository }}" --pattern latest.json --dir feed
           python3 - <<'PY'
           import json, sys

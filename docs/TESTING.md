@@ -1,0 +1,168 @@
+# ZeroClip v1.4.0 — Manual Windows test checklist
+
+**Who this is for:** the maintainer, on a real Windows 10/11 machine.
+**Why:** CI on GitHub only proves that the code *compiles*, that the unit tests pass and
+that the app/installers build. Nothing below can be checked without a desktop session,
+a real clipboard and real Telegram / Word / Explorer / password managers. Every item
+is manual. Do not mark the release "tested" until you have walked through it.
+
+Record the result of each item as `PASS` / `FAIL` / `N/A` and keep this file updated.
+
+- Build under test: `ZeroClip_1.4.0_x64-setup.exe` (and `_x86` if you have a 32-bit VM).
+- Suggested hardware: one normal machine **and**, if possible, a copy of the real
+  v1.3.0 profile (see §8) before installing 1.4.0 over it.
+
+---
+
+## 1. Start-up, key persistence, no blank window
+
+| # | Steps | Expected |
+| :-- | :-- | :-- |
+| 1.1 | Install 1.4.0, start it, press `Alt+V`, copy something, close with `✕`. | Window shows, item appears. |
+| 1.2 | Quit from the tray ("Quit ZeroClip"), start again, press `Alt+V`. | History is still there (same master key). |
+| 1.3 | Repeat quit/start 5×. | Never a blank/white window. |
+| 1.4 | Show → `Esc` → show → `Esc` … 20×. | Window renders every time; no webview "white flash" and no dead window. |
+| 1.5 | Bring the window up, press `Alt+F4`. | Window hides to tray (app keeps running), clipboard capture still works while hidden. |
+| 1.6 | Show, copy text in Notepad, `Alt+V`, `Enter`. | Text is pasted into Notepad. |
+| 1.7 | After 1.4–1.6, quit + start. | Works: the webview was not left in the invisible/low-memory state. |
+
+If Windows Credential Manager is locked or unavailable the app must show a **message
+box** and exit **without touching the history** — it must never silently create a new key
+(that would make the old history unreadable).
+
+## 2. Keyboard / WebView2 lock-down (both layouts)
+
+Run this section once with the **English** layout and once with the **Persian (FA)**
+layout active in Windows.
+
+| # | Steps | Expected |
+| :-- | :-- | :-- |
+| 2.1 | `Ctrl+P` with an item selected (Persian layout too). | Item is pinned/unpinned. **No** print dialog. |
+| 2.2 | `Ctrl+S` | Nothing (no "save page" dialog). |
+| 2.3 | `Ctrl+U`, `Ctrl+R`, `F5` | Nothing (no view-source / reload / blank page). |
+| 2.4 | `F12`, `Ctrl+Shift+I` | Nothing in the release build (devtools disabled). |
+| 2.5 | `Ctrl+F` | Focus moves to ZeroClip's own search box. |
+| 2.6 | `Ctrl+P` inside Settings, inside Quick Actions, inside the panic-wipe dialog. | Pin toggles *or* does nothing, but never opens print, and the dialog stays open. |
+| 2.7 | Right-click on a card and in the empty area. | **ZeroClip's own menu** (Paste/Pin/Save Image/More/Delete) on a card; nothing in the empty area. No browser menu, no "Save as", no "Inspect". |
+| 2.8 | Drag a file from Explorer onto the window, and drop one. | Nothing happens: the window must not navigate to `file:///…`. |
+| 2.9 | `Ctrl` + mouse wheel, `Ctrl` +/-, `Ctrl+0`. | Window zoom does not change. |
+| 2.10 | `F3`, `F7`, `F11`, `Alt+←/→`, `Backspace` on an empty search. | Nothing that looks like browser navigation. |
+
+## 3. Images
+
+| # | Steps | Expected |
+| :-- | :-- | :-- |
+| 3.1 | `Win+Shift+S`, select an area, press `Alt+V`, `Enter`, paste into **Telegram**. | Image is sent as a picture (not a path/base64 text). |
+| 3.2 | Same screenshot → paste into **Word**. | Picture appears. |
+| 3.3 | Same screenshot → paste into **Paint**. | Paste succeeds (it may ask to enlarge the canvas). |
+| 3.4 | Same screenshot → paste into a browser text box (e.g. WhatsApp Web). | Image attaches/preview appears. |
+| 3.5 | Copy a PNG **with transparency** from a browser (right-click → Copy image), paste into Paint / an editor. | Transparency is preserved (not a black background). |
+| 3.6 | Image card → **Save Image**. | PNG written to `%USERPROFILE%\Pictures\ZeroClip\ZeroClip_<date>.png`, toast shows the path, the file opens and looks correct. |
+| 3.7 | Copy a link to an image file in Explorer (select the `.png` file, `Ctrl+C`). | Per v1.4.0 design **the image wins**: an image card appears (not a files card). |
+| 3.8 | Copy a very large screenshot (multi-monitor, ~8K). | Either captured with a small thumbnail, or ignored — but never freezes or grows RAM by hundreds of MB. |
+
+## 4. Files (Explorer)
+
+| # | Steps | Expected |
+| :-- | :-- | :-- |
+| 4.1 | Select 2–3 **non-image** files in Explorer (`Ctrl+C`), `Alt+V`, `Enter`, paste into Explorer. | The same files are pasted. |
+| 4.2 | Copy one PDF in Explorer, `Alt+V`, `Enter`, paste into an e-mail client. | The file is attached. |
+| 4.3 | Copy a folder in Explorer. | Behaviour recorded here (folder copy is `CF_HDROP` too); paste should recreate the paste of the folder path — note whatever happens. |
+| 4.4 | Files card in the UI. | Shows up to 3 names and `N files`; Enter pastes files, not the text of paths. |
+
+## 5. Password managers and exclusions
+
+| # | Steps | Expected |
+| :-- | :-- | :-- |
+| 5.1 | Copy a password in **KeePassXC**. | Nothing is added to ZeroClip. |
+| 5.2 | Copy a password in **Bitwarden** (desktop app). | Nothing is added. |
+| 5.3 | Copy from **1Password** (if installed). | Nothing is added. |
+| 5.4 | Settings → Excluded apps: add `notepad.exe`; copy text from Notepad. | Nothing is added. Remove it again. |
+| 5.5 | Check the DB directly (see §8 for a DB viewer): `zeroclip.db` must not contain the test password in plaintext. | Not found. |
+| 5.6 | Ghost Mode ON: copy 3 things; Ghost OFF. | Nothing copied during Ghost is stored afterwards. |
+
+## 6. Hotkey
+
+| # | Steps | Expected |
+| :-- | :-- | :-- |
+| 6.1 | `Alt+V` | Window toggles; press twice quickly → no double toggle/ghost window. |
+| 6.2 | Register `Alt+V` in another app first (or use a known-taken combo), start ZeroClip. | Banner "shortcut … is used by another app" appears; clicking it opens Settings. |
+| 6.3 | Settings → Shortcut → press `Ctrl+Shift+V` → Save. | New combo opens the window; the old one no longer does; after restart the new combo is used. |
+| 6.4 | Try to set a combo that is already taken. | Toast "cannot be registered"; the **old** shortcut keeps working. |
+
+## 7. Search / selection / delete / tray
+
+| # | Steps | Expected |
+| :-- | :-- | :-- |
+| 7.1 | Type a query, then `Delete`. | Deletes text in the search box, **not** a history item. |
+| 7.2 | Empty search, item selected, `Delete`. | The item is deleted; selection moves to a neighbour (not to the top). |
+| 7.3 | Pin an item, copy 20 more things. | Pinned item stays at top and is never auto-deleted. |
+| 7.4 | Pin an OTP item with a running burn timer. | Pinning stops the burn (timer disappears, item stays). |
+| 7.5 | Arrow up/down through 60+ items. | Selected card scrolls into view; more pages load when scrolling. |
+| 7.6 | `✕`, tray icon click, tray menu (Show / Ghost / Clear history / Quit). | Each does what it says; there is no Minimize button in the header. |
+| 7.7 | Settings → change theme dark/light, language fa/en, save, restart. | Both persist; direction RTL/LTR correct; all texts translated. |
+| 7.8 | Panic Wipe (🔥) → in-app confirmation. | No native `confirm()` dialog; history and system clipboard are cleared. |
+
+## 8. Upgrade from a real v1.3.0 profile (data migration)
+
+`__` = fill in on your machine.
+
+| # | Steps | Expected |
+| :-- | :-- | :-- |
+| 8.1 | On a machine with real v1.3.0, copy `%APPDATA%\com.kourosh242.zeroclip\zeroclip.db*` (and `-wal`/`-shm`) to a backup. | Files exist (v1.3.0 stores the DB there). |
+| 8.2 | Note a bank-card number you have in the old history. Search for it **as plaintext** in the old DB files (`Select-String`). | v1.3.0 leaves the card number in plaintext metadata — record the finding. |
+| 8.3 | Install 1.4.0 over v1.3.0, start it. | Starts; history is visible; old images show as thumbnails. |
+| 8.4 | Search the new DB files for the same card number in plaintext. | **Not found** (metadata is encrypted after migration). |
+| 8.5 | Rows that cannot be decrypted (if you can simulate them) are removed. | App still starts; no crash. |
+| 8.6 | Settings → auto-delete-days after migration. | Reset to 0 (off) on migration, so no surprise deletion. |
+
+> Note: rows are only re-encrypted if their content can be decrypted with the **same**
+> master key (Credential Manager entry must survive the upgrade — see §1).
+
+## 9. Updates (needs the published v1.4.0 release)
+
+| # | Steps | Expected |
+| :-- | :-- | :-- |
+| 9.1 | Install real **v1.3.0** → Settings → Check for updates. | v1.4.0 is offered (the 1.3.0 updater is the old one; the download is unsigned there — note the behaviour). |
+| 9.2 | Finish the install; Settings shows the version from `package.json`/`tauri.conf.json`. | `v1.4.0`, architecture label correct (x64/x86). |
+| 9.3 | From v1.4.0, check for updates. | "You are running the latest version". |
+| 9.4 | **Later signed update:** publish e.g. v1.4.1 (signed) and update from 1.4.0. | Download progress bar, installer runs, app restarts with the new version. |
+| 9.5 | **Tampered installer:** host a modified installer and point `latest.json` at it (or edit the signature). | The updater **refuses** to install; error is shown; app keeps running the old version. |
+| 9.6 | Update while the window is hidden (in tray). | Update still installs (passive mode, no prompt about deleting history). |
+
+## 10. Memory (copy real numbers into README)
+
+Run once **hidden** (press `Esc`, wait ~10 s) and once **open**:
+
+```powershell
+$root = (Get-Process ZeroClip).Id
+$all  = Get-CimInstance Win32_Process
+function Kids($p){ $all | ? ParentProcessId -eq $p | % { $_.ProcessId; Kids $_.ProcessId } }
+$ids  = @($root) + @(Kids $root)
+(Get-Process -Id $ids | Measure-Object -Property PrivateMemorySize64 -Sum).Sum / 1MB
+```
+
+| State | Total (ZeroClip + `msedgewebview2.exe`) |
+| :-- | :-- |
+| Idle in tray (hidden) | `__ MB` |
+| Window open | `__ MB` |
+
+Put the measured values into `README.md` (fa) and `README.en.md` (en). Do not guess them.
+
+## 11. Regression spot-checks from older versions
+
+- `alwaysOnTop: false` — the window does **not** stay above other windows.
+- No auto-hide while the Magic Wand (`Tab`), the 🔥 confirmation, or typing in search is open.
+- Bank card: Luhn-valid Iranians get the bank badge; `Enter` = raw digits (gateway),
+  `Shift+Enter` = copy; formatted variant in the Quick Actions menu.
+- Sheba/IBAN (`IR` + 24 digits) detection works.
+- Persian fix engine: `sghl` → `سلام`, `ي`/`ك` → `ی`/`ک`, digits conversion both ways.
+- JSON / JWT / Base64 / SHA-256 / MD5 transforms update the item in place and copy it.
+- Transform to a text that already exists → toast, no crash, no duplicate.
+- `12,345.50` through the keyboard fix stays `12,345.50` (digits/punctuation untouched).
+- Both installers show English **and** Farsi in the NSIS language selector.
+
+---
+
+When everything is checked, fill in the memory table, add the demo GIF
+(`docs/demo.gif`), and update `CHANGELOG.md` if any behaviour had to be adjusted.
