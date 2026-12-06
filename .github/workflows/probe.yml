@@ -1,0 +1,22 @@
+name: probe
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [arena/60f9ae4d-zeroclip]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Probe summary channel
+        run: |
+          echo "probe-line-1"
+          echo "### result" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          echo "probe-line-1" >> "$GITHUB_STEP_SUMMARY"
+          echo "probe-line-2" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
