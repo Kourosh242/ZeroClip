@@ -2,14 +2,10 @@
   "name": "CI",
   "on": {
     "push": {
-      "branches": [
-        "main"
-      ]
+      "branches": ["main"]
     },
     "pull_request": {
-      "branches": [
-        "main"
-      ]
+      "branches": ["main"]
     }
   },
   "permissions": {
@@ -55,12 +51,44 @@
           "name": "Cargo check, clippy & tests",
           "shell": "bash",
           "working-directory": "src-tauri",
-          "run": "set +e\nexport CARGO_TERM_COLOR=never\nLOG=\"$RUNNER_TEMP/ci\"\nmkdir -p \"$LOG\"\ncargo tree -i webview2-com > \"$LOG/tree-webview2-com.log\" 2>&1\necho \"exit=$?\" >> \"$LOG/tree-webview2-com.log\"\ncargo tree -i windows > \"$LOG/tree-windows.log\" 2>&1\necho \"exit=$?\" >> \"$LOG/tree-windows.log\"\ncargo check --all-targets --message-format=short > \"$LOG/check.log\" 2>&1\necho \"exit=$?\" >> \"$LOG/check.log\"\ncargo clippy --all-targets --message-format=short > \"$LOG/clippy.log\" 2>&1\necho \"exit=$?\" >> \"$LOG/clippy.log\"\ncargo test > \"$LOG/test.log\" 2>&1\necho \"exit=$?\" >> \"$LOG/test.log\"\ncd ..\npython scripts/ci_report.py\n",
           "env": {
             "GH_TOKEN": "${{ secrets.GITHUB_TOKEN }}",
-            "SHA": "${{ github.sha }}",
+            "SHA": "${{ github.event.pull_request.head.sha || github.sha }}",
             "RUN_URL": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          },
+          "run": "set +e\nexport CARGO_TERM_COLOR=never\nLOG=\"$RUNNER_TEMP/ci\"\nmkdir -p \"$LOG\"\ncargo check --all-targets --message-format=short > \"$LOG/check.log\" 2>&1\necho \"exit=$?\" >> \"$LOG/check.log\"\ncargo clippy --all-targets --message-format=short > \"$LOG/clippy.log\" 2>&1\necho \"exit=$?\" >> \"$LOG/clippy.log\"\ncargo test > \"$LOG/test.log\" 2>&1\necho \"exit=$?\" >> \"$LOG/test.log\"\ncd ..\npython scripts/ci_report.py\n"
+        }
+      ]
+    },
+    "facts": {
+      "needs": "check",
+      "runs-on": "windows-latest",
+      "steps": [
+        {
+          "uses": "actions/checkout@v4"
+        },
+        {
+          "name": "Install Rust",
+          "uses": "dtolnay/rust-toolchain@stable"
+        },
+        {
+          "name": "Rust Cache",
+          "uses": "swatinem/rust-cache@v2",
+          "with": {
+            "workspaces": "src-tauri"
           }
+        },
+        {
+          "name": "Dependency facts",
+          "shell": "bash",
+          "working-directory": "src-tauri",
+          "env": {
+            "GH_TOKEN": "${{ secrets.GITHUB_TOKEN }}",
+            "SHA": "${{ github.event.pull_request.head.sha || github.sha }}",
+            "RUN_URL": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}",
+            "REPORT_LOGS": "facts"
+          },
+          "run": "set +e\nexport CARGO_TERM_COLOR=never\nLOG=\"$RUNNER_TEMP/ci\"\nmkdir -p \"$LOG\"\nF=\"$LOG/facts.log\"\n{\n  echo '### cargo tree -i webview2-com'\n  cargo tree -i webview2-com -e normal --depth 4\n  echo '### cargo tree -i windows'\n  cargo tree -i windows -e normal --depth 4\n  echo '### direct deps versions'\n  cargo tree -e normal --depth 1 -p tauri\n  cargo tree -e normal --depth 1 -p wry\n  cargo tree -e normal --depth 1 -p tauri-plugin-updater\n  cargo tree -e normal --depth 1 -p tauri-plugin-global-shortcut\n  cargo tree -e normal --depth 1 -p tauri-plugin-autostart\n  cargo tree -e normal --depth 1 -p tauri-plugin-single-instance\n  cargo tree -e normal --depth 1 -p keyring\n  cargo tree -e normal --depth 1 -p arboard\n  cargo tree -e normal --depth 1 -p rusqlite\n  cargo tree -e normal --depth 1 -p image\n  echo '### windows-sys consumers'\n  cargo tree -i windows-sys -e normal --depth 2 | head -40\n  echo '### nsis templates'\n  find \"$USERPROFILE/.cargo/registry/src\" -maxdepth 4 -iname '*.nsi' 2>/dev/null | head -20\n  find \"$USERPROFILE/.cargo/git\" -maxdepth 8 -iname '*.nsi' 2>/dev/null | head -20\n  echo '### nsis template: UpdateMode occurrences'\n  for f in $(find \"$USERPROFILE/.cargo\" -maxdepth 8 -iname 'installer.nsi' 2>/dev/null); do echo \"FILE: $f\"; grep -n 'UpdateMode\\|NSIS_HOOK_PREINSTALL\\|SetSilent\\|Silent' \"$f\" | head -40; done\n  echo '### end'\n} > \"$F\" 2>&1\ncd ..\npython scripts/ci_report.py\n"
         }
       ]
     }
