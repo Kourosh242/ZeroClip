@@ -37,3 +37,6 @@ Desktop.ini
 
 # Rust build output inside the Tauri crate
 /src-tauri/target
+
+# Rust dependency lockfile IS committed (reproducible builds / CI cache)
+!/src-tauri/Cargo.lock

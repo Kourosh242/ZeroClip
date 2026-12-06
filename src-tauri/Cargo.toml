@@ -12,10 +12,11 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [features]
 default = ["webview-suspend"]
 # Suspend-like low-memory mode for WebView2 while the window is hidden
-# (ICoreWebView2_19::SetMemoryUsageTargetLevel + Settings3). Needs the `webview2-com`
-# and `windows` versions below to match the ones used by your resolved `tauri`/`wry`
-# (check with `cargo tree -i webview2-com`). Build with `--no-default-features`
-# to disable it without touching the rest of the app.
+# (ICoreWebView2_19::SetMemoryUsageTargetLevel + Settings3). The `webview2-com` and
+# `windows` crates below are pinned to the exact versions `tauri`/`wry` resolve
+# (verify with `cargo tree -i webview2-com@0.39.1`), so the COM types are the same
+# types. When Dependabot bumps tauri, bump these two together.
+# Build with `--no-default-features` to disable it without touching the rest of the app.
 webview-suspend = ["dep:webview2-com", "dep:windows"]
 
 [build-dependencies]
@@ -54,8 +55,8 @@ windows-sys = { version = "0.59", features = [
   "Win32_System_Memory",
   "Win32_System_Diagnostics_ToolHelp"
 ] }
-webview2-com = { version = "0.38", optional = true }
-windows = { version = "0.61", optional = true }
+webview2-com = { version = "=0.39.1", optional = true }
+windows = { version = "=0.62.2", optional = true }
 
 [profile.release]
 panic = "abort"
