@@ -21,6 +21,7 @@
 *.cert
 .tauri/
 .secrets/
+.zeroclip-secrets/
 tauri-signing-key*
 *.sig
 

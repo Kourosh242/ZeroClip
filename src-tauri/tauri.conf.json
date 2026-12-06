@@ -61,7 +61,7 @@
       "endpoints": [
         "https://github.com/Kourosh242/ZeroClip/releases/latest/download/latest.json"
       ],
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDE4QTI2NTBGRjQ5Mjc0OTAKUldTUWRKTDBEMldpR0d4U1ZRMWExZzM0ejVDT0p3V2ZpaThsS2FkcVhaWkhRRHVnYUxDZlBuUXAK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDc1ODJFODNEQTlFMkZENTYKUldSVy9lS3BQZWlDZGNxdjRyWTYvMG0wcURDOHBPYVJlSW05VWNLT2dEbUwwTytSTzUydlFROXMK",
       "windows": {
         "installMode": "passive"
       }
