@@ -190,9 +190,11 @@ mod keyboard_tests {
 
     #[test]
     fn ascii_punctuation_survives_both_directions() {
-        // Persian + ASCII brackets used to become "sghl P۱O nkdh".
-        assert_eq!(fix_keyboard_layout("سلام [۱] دنیا"), "سلام [۱] دنیا");
-        assert_eq!(fix_keyboard_layout("سلام (تست) دنیا"), "سلام (تست) دنیا");
+        // Persian -> English: the letters must convert, the ASCII brackets must
+        // not. Before the fix this produced "sghl P۱O nkdh" ('[' became 'P' and
+        // ']' became 'O' because the layout map contains both directions).
+        assert_eq!(fix_keyboard_layout("سلام [۱] دنیا"), "sghl [۱] nkdh");
+        assert_eq!(fix_keyboard_layout("سلام (تست) دنیا"), "sghl (jsj) nkdh");
         // A real layout mistake still converts.
         assert_eq!(fix_keyboard_layout("sghl"), "سلام");
     }
