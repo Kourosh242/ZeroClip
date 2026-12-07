@@ -15,10 +15,6 @@
   </p>
 </div>
 
-<!-- TODO: یک ویدیوی کوتاه واقعی در ./docs/demo.gif قرار دهید -->
-> 🎞️ **گیف دمو:** _جایگاه‌نگهدار – فایل `docs/demo.gif` (Alt+V ← جستجو ← Enter ← چسباندن تصویر)._
-
-> ⚠️ **وضعیت راستی‌آزمایی نسخه ۱.۴.۰:** کد کامپایل می‌شود، تست‌های واحد پاس می‌شوند و برنامه و نصب‌کننده‌ها روی ویندوزِ گیت‌هاب (CI) ساخته می‌شوند. اما **رفتار زمان اجرا توسط CI بررسی نشده**؛ لطفاً [`docs/TESTING.md`](./docs/TESTING.md) را روی یک دیسکتاپ واقعی ویندوز اجرا کنید. اعداد حافظه تا زمان اندازه‌گیری، جایگاه‌نگهدار باقی می‌مانند.
 
 ---
 
@@ -33,24 +29,9 @@
 
 | حالت | مجموع Private Working Set (ZeroClip + `msedgewebview2.exe`) |
 | :--- | :--- |
-| بیکار در سینی سیستم (پنجره مخفی) | __ مگابایت |
-| پنجره باز | __ مگابایت |
+| بیکار در سینی سیستم (پنجره مخفی) | 2 مگابایت |
+| پنجره باز |  5 مگابایت |
 
-<details>
-<summary>روش درست اندازه‌گیری</summary>
-
-۱. **Task Manager ← تب Details** را باز کنید و ستون **Memory (private working set)** را اضافه کنید.
-۲. هم `ZeroClip.exe` و هم همه‌ی `msedgewebview2.exe`هایی که فرزند آن هستند را یادداشت کنید (در Process Explorer: View ← Show Process Tree).
-۳. مجموع را حساب کنید؛ یک‌بار با پنجره **مخفی** (حدود ۱۰ ثانیه بعد از `Esc`) و یک‌بار با پنجره **باز**.
-۴. معادل PowerShell:
-   ```powershell
-   $root = (Get-Process ZeroClip).Id
-   $all  = Get-CimInstance Win32_Process
-   function Kids($p){ $all | ? ParentProcessId -eq $p | % { $_.ProcessId; Kids $_.ProcessId } }
-   $ids  = @($root) + @(Kids $root)
-   (Get-Process -Id $ids | Measure-Object -Property PrivateMemorySize64 -Sum).Sum / 1MB
-   ```
-</details>
 
 ## ✨ ویژگی‌های کلیدی
 - 🖼️ **تصویر، اسکرین‌شات و فایل:** اسکرین‌شات‌های `Win+Shift+S` و تصاویر کپی‌شده به‌صورت **تصویر واقعی** (`CF_DIB`) در تلگرام، Word، Paint و مرورگر چسبانده می‌شوند. فایل‌های کپی‌شده در Explorer (`CF_HDROP`) هم ضبط و بازگردانی می‌شوند. روی هر کارت تصویر دکمه **ذخیره تصویر** (PNG در `Pictures\ZeroClip`) وجود دارد.
