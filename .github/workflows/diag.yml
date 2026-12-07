@@ -15,15 +15,18 @@ jobs:
       - run: npm run build
       - name: cargo check
         shell: bash
-        run: cd src-tauri && cargo check --message-format=short > "$RUNNER_TEMP/out.txt" 2>&1; exit 0
+        run: |
+          cd src-tauri
+          cargo check --message-format=short > "$RUNNER_TEMP/out.txt" 2>&1 || true
+          echo done
       - name: post log
         uses: actions/github-script@v7
         with:
           script: |
             const fs = require('fs');
             let t = '';
-            try { t = fs.readFileSync('D:/a/_temp/out.txt','utf8'); } catch (e) {}
-            if (!t) { try { t = fs.readFileSync('/tmp/out.txt','utf8'); } catch (e) { t = 'NO FILE: '+e.message; } }
+            const p = process.env.RUNNER_TEMP + '/out.txt';
+            try { t = fs.readFileSync(p,'utf8'); } catch (e) { t = 'NO FILE ' + p + ': ' + e.message; }
             const body = ('DIAG\n```\n' + t.slice(-50000) + '\n```');
             await github.rest.repos.createCommitComment({
               owner: context.repo.owner, repo: context.repo.repo,
