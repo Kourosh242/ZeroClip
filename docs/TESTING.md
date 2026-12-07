@@ -180,3 +180,23 @@ When everything is checked, fill in the memory table, add the demo GIF
 | 12.7 | Create two items with the same text, use a Quick Action (e.g. uppercase) on one of them so the result equals the other. | Toast says an identical item already existed; the card does **not** show the old pre-transform text. |
 | 12.8 | Delete single items repeatedly (10–20 cards, some with images), then check the size of `%APPDATA%\com.kourosh242.zeroclip\*.db`. | The file does not keep growing after each delete; it is reclaimed once free pages dominate. |
 | 12.9 | Open Settings → check "Download and install" after a restart when the update banner was shown earlier. | The update is downloaded and installed (no "No update has been checked yet"). |
+
+## 13. Second-pass fixes (v1.5.0)
+
+| # | Steps | Expected |
+| :-- | :-- | :-- |
+| 13.1 | Uninstall from Apps & features, leave the `Delete app data` checkbox **unticked**. | Exactly one confirmation page; **no** second "delete history?" prompt; history survives. |
+| 13.2 | Same with the checkbox **ticked**. | History + settings are gone; no extra prompt. |
+| 13.3 | Silent uninstall: `uninstall.exe /S`. | Returns quickly; never waits for a message box. |
+| 13.4 | Manual upgrade: install 1.5.0 over 1.4.0, choose **"Uninstall before installing"**. | No "delete history?" prompt in the middle; history survives after the upgrade. |
+| 13.5 | Copy `2026`, `1404`, `125000` and `500000`, wait 90 s. | All four still exist (not auto-burned). `482915` alone is still deleted as an OTP. |
+| 13.6 | Copy `Your verification code: 8351` and `کد یکبار مصرف: ۴۲۸۱`. | Both are treated as OTP and burned after 60 s. |
+| 13.7 | Copy a plain English e-mail containing "wallet"/"return". | Category is **Text**, not Code. |
+| 13.8 | Copy `سلام [۱] دنیا`, run Persian→English layout fix. | Brackets and parentheses stay `[ ] ( )`; only letters change. |
+| 13.9 | Copy a transparent PNG (logo) from a browser. | Card thumbnail has a white background, not black. |
+| 13.10 | Set Max History to 5000, create >200 items. | Scrolling reaches items past #200; search also finds them. |
+| 13.11 | Change language to Persian, restart. | Tray menu is Persian. |
+| 13.12 | Force a failed update download (Disconnect network right after clicking). | Error is shown; clicking "download and install" again works without pressing "check" first. |
+| 13.13 | Deny autostart (e.g. group policy off) and toggle "start with Windows", Save. | Settings do **not** close; an error is shown. |
+| 13.14 | Rename/corrupt one field in the settings JSON (advanced), restart. | Other settings are kept (defaults only for the broken field). |
+| 13.15 | Start a password manager **as Administrator**, copy a secret from it. | The app is still recognised in the excluded list (nothing captured). |

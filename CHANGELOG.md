@@ -2,11 +2,11 @@
 
 ## [1.5.0] - 2026-12-06
 
-> **Verification status.** The frontend was type-checked and built (`tsc --noEmit`,
-> `vite build`). The Rust and NSIS changes in this release were **not** compiled in
-> the author's sandbox (no Rust/NSIS toolchain available); they are validated by the
-> CI bundle job on the pull request. Runtime behaviour is covered by the manual
-> checklist in [`docs/TESTING.md`](./docs/TESTING.md).
+> **Verification status.** The frontend is type-checked and built (`tsc --noEmit`,
+> `vite build`) and the Rust side has passed the CI `check` job (cargo check, clippy,
+> tests) and the `bundle` job (which compiles the NSIS script with makensis) on
+> `windows-latest`. Runtime behaviour is still not provable by CI and is covered by the
+> manual checklist in [`docs/TESTING.md`](./docs/TESTING.md).
 
 ### Fixed
 - **Clipboard hint no longer lies about the hotkey:** the history search box said
@@ -41,6 +41,65 @@
   The pending update was held in memory only, so the command returned
   *"No update has been checked yet"*. It now re-checks the feed (with the same
   strictly-newer and official-URL validation) when no pending update is in memory.
+
+### Fixed (second review pass)
+- **Uninstaller no longer asks twice and can no longer hang.** The Tauri template
+  already draws a `Delete app data` checkbox on the uninstall confirmation page and
+  removes `%APPDATA%\<id>` and `%LOCALAPPDATA%\<id>` when it is ticked. The hook added
+  a second `MessageBox` **without `/SD` and without a silent-mode check**, so a silent
+  or passive uninstall could block forever; it also fired during a *manual* upgrade,
+  because the reinstall page runs `uninstall.exe` without `/UPDATE` (reinstall.nsh
+  appends it only when `$UpdateMode = 1`). The hook now does nothing.
+- **The "delete the master key" line could never work.** `keyring` stores a **generic
+  Credential Manager entry**, not a registry value; for
+  `Entry::new("com.kourosh242.zeroclip", "master_key")` the target name is
+  `master_key.com.kourosh242.zeroclip` (keyring-rs `src/windows.rs`). The
+  `DeleteRegValue …\Credentials\…` line removed nothing. It is gone, and the comment
+  now explains where the entry really lives. (A stale key is harmless: the database it
+  protected is gone.)
+- **Settings could reset themselves.** `AppSettings` is read with
+  `from_str(..).unwrap_or_default()`, so a single missing field reset *every* setting
+  (language, shortcut, excluded apps). It now has `#[serde(default)]`, so fields fall
+  back one by one.
+- **Years and amounts were burned as OTPs.** Any 4–8 digit text became `sensitive_otp`
+  and was deleted after 60 s: `2026`, `1404`, `125000`. Now a bare 6–8 digit number (not
+  a 1900–2100 year, not a rounded amount) is still an OTP; 4–5 digit numbers only count
+  next to OTP wording, and numbers inside prose are never burned.
+- **Panic wipe reported success on failure.** `panicWipe` swallowed the error with
+  `catch {}` and the UI always showed "all history wiped". The error is now shown and
+  the success toast only appears after the backend confirmed the wipe.
+- **Excluded apps were silently ignored for elevated processes.** The owner name was read
+  with `OpenProcess(PROCESS_VM_READ)`, which is refused for elevated/protected processes
+  (e.g. a password manager started as Administrator), so the app disappeared from the
+  exclusion match. It now uses `PROCESS_QUERY_LIMITED_INFORMATION` +
+  `QueryFullProcessImageNameW`.
+- **A crash during the v1.3 migration could lose data.** `user_version` was written
+  *after* `COMMIT` and neither result was checked; quitting in between deleted image
+  rows and double-encrypted metadata on the next start. The marker is now written
+  inside the same transaction and a failure rolls back.
+- **A failed download left the update button permanently broken.** The pending update
+  was consumed by the failed attempt; the dialog now re-checks the feed right after a
+  failure so the next click works.
+- **Persian ↔ English layout fix corrupted ASCII punctuation.** `[` was rewritten to `P`
+  and `]` to `O`, so `سلام [۱] دنیا` became `sghl P۱O nkdh`. Punctuation that exists on
+  both layouts is now passed through untouched.
+- **Prose was classified as code.** A single substring hit (`let `, `class `, `return `)
+  was enough, so "wallet", "classic" and ordinary e-mails became `code`. Markers must now
+  sit on a token boundary and at least two distinct markers must be present.
+- **The tray menu stayed English on a Persian install.** It now follows
+  `settings.language`.
+- **Update URLs were compared case-sensitively.** A `Kourosh242` vs `kourosh242`
+  difference would reject every genuine update. The owner and repository are compared
+  case-insensitively (the host and path are still exact).
+- **Items past the 200th were unreachable.** The list had a hard `limit: 200` while
+  `max_history` allows 5000; the page size now follows `max_history`.
+- **Transparent images showed as black squares in the list.** The JPEG thumbnail dropped
+  the alpha channel with `to_rgb8()`; the thumbnail is now composited onto white first.
+- **The search held the SQLite lock while decrypting the whole history.** Rows are read
+  in one short pass and decrypted without the lock, and image rows are skipped before
+  decryption when a text query is present.
+- **Large clipboard images were copied up to four times.** An oversized image now stops
+  the retry loop instead of being re-read; normal retries are down from 3 to 1.
 
 ### Changed
 - **Dead autostart argument removed:** the app was registered at login with

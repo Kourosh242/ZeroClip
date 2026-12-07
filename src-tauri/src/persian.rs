@@ -60,6 +60,16 @@ pub fn fix_keyboard_layout(input: &str) -> String {
         return input.to_string();
     }
 
+    // The key map is a layout, not an alphabet: `[` -> `ج` and `P` -> `[` are both
+    // entries, so a Persian sentence containing ASCII punctuation was rewritten
+    // into junk on the way back to English ("سلام [۱] دنیا" became
+    // "sghl P۱O nkdh"). ASCII punctuation that exists on both layouts is passed
+    // through untouched in both directions.
+    const KEEP_AS_IS: [char; 24] = [
+        '[', ']', '{', '}', '(', ')', '<', '>', ':', '"', '|', '?', '!', '@', '#', '$',
+        '%', '^', '&', '*', '+', '=', '~', '`',
+    ];
+
     let is_mostly_ascii = input.chars().filter(|c| c.is_ascii_alphabetic()).count()
         >= input.chars().filter(|c| !c.is_ascii() && !c.is_whitespace()).count();
 
@@ -67,6 +77,9 @@ pub fn fix_keyboard_layout(input: &str) -> String {
         input
             .chars()
             .map(|c| {
+                if KEEP_AS_IS.contains(&c) {
+                    return c;
+                }
                 en_to_fa
                     .iter()
                     .find(|(en, _)| *en == c)
@@ -78,6 +91,9 @@ pub fn fix_keyboard_layout(input: &str) -> String {
         input
             .chars()
             .map(|c| {
+                if KEEP_AS_IS.contains(&c) {
+                    return c;
+                }
                 en_to_fa
                     .iter()
                     .find(|(_, fa)| *fa == c)
@@ -169,6 +185,15 @@ mod keyboard_tests {
 
     #[test]
     fn latin_typed_on_persian_layout_is_converted() {
+        assert_eq!(fix_keyboard_layout("sghl"), "سلام");
+    }
+
+    #[test]
+    fn ascii_punctuation_survives_both_directions() {
+        // Persian + ASCII brackets used to become "sghl P۱O nkdh".
+        assert_eq!(fix_keyboard_layout("سلام [۱] دنیا"), "سلام [۱] دنیا");
+        assert_eq!(fix_keyboard_layout("سلام (تست) دنیا"), "سلام (تست) دنیا");
+        // A real layout mistake still converts.
         assert_eq!(fix_keyboard_layout("sghl"), "سلام");
     }
 }

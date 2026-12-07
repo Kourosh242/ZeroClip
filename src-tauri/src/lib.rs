@@ -605,11 +605,18 @@ pub fn run() {
             }
             trim_memory_soon();
 
-            // Build System Tray
-            let show_i = MenuItem::with_id(app, "show", "Show ZeroClip", true, None::<&str>)?;
-            let incognito_i = MenuItem::with_id(app, "incognito", "Toggle Ghost Mode", true, None::<&str>)?;
-            let clear_i = MenuItem::with_id(app, "clear", "Clear History", true, None::<&str>)?;
-            let quit_i = MenuItem::with_id(app, "quit", "Quit ZeroClip", true, None::<&str>)?;
+            // Build System Tray. The window itself follows `settings.language`, so the
+            // tray menu does too - it used to stay English on a Persian install.
+            let fa = settings.language == "fa";
+            let (t_show, t_ghost, t_clear, t_quit) = if fa {
+                ("نمایش ZeroClip", "تغییر حالت روح", "پاک‌کردن تاریخچه", "خروج از ZeroClip")
+            } else {
+                ("Show ZeroClip", "Toggle Ghost Mode", "Clear History", "Quit ZeroClip")
+            };
+            let show_i = MenuItem::with_id(app, "show", t_show, true, None::<&str>)?;
+            let incognito_i = MenuItem::with_id(app, "incognito", t_ghost, true, None::<&str>)?;
+            let clear_i = MenuItem::with_id(app, "clear", t_clear, true, None::<&str>)?;
+            let quit_i = MenuItem::with_id(app, "quit", t_quit, true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_i, &incognito_i, &clear_i, &quit_i])?;
 
             let db_tray = Arc::clone(&db);

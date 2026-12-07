@@ -68,8 +68,24 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
 }
 
 /// Installers may only come from the project's GitHub releases over HTTPS.
+///
+/// The host, owner and repository are compared case-insensitively: GitHub treats
+/// them that way, and a `Kourosh242` vs `kourosh242` mismatch would otherwise
+/// reject every genuine update. The rest of the path (which decides *what* is
+/// downloaded) must still match exactly, so this stays a host-and-repository
+/// check and not a loose "contains".
 pub fn is_trusted_download_url(url: &str) -> bool {
-    url.starts_with("https://github.com/Kourosh242/ZeroClip/releases/")
+    const PREFIX: &str = "https://github.com/";
+    let Some(rest) = url.strip_prefix(PREFIX) else {
+        return false;
+    };
+    let mut parts = rest.splitn(3, '/');
+    let owner = parts.next().unwrap_or("");
+    let repo = parts.next().unwrap_or("");
+    let tail = parts.next().unwrap_or("");
+    owner.eq_ignore_ascii_case("kourosh242")
+        && repo.eq_ignore_ascii_case("zeroclip")
+        && (tail.is_empty() || tail.starts_with("releases/"))
 }
 
 /// Asks the feed, then applies every safety rule (strictly newer, official URL).
@@ -229,5 +245,17 @@ mod tests {
         assert!(!is_trusted_download_url("https://evil.example/Kourosh242/ZeroClip/releases/x.exe"));
         assert!(!is_trusted_download_url("https://github.com@evil.example/Kourosh242/ZeroClip/releases/x.exe"));
         assert!(!is_trusted_download_url("https://github.com/Someone/Else/releases/download/v1/x.exe"));
+    }
+
+    #[test]
+    fn trusted_update_urls_ignore_user_and_repo_case() {
+        assert!(is_trusted_download_url("https://github.com/Kourosh242/ZeroClip/releases/download/v1/a.exe"));
+        assert!(is_trusted_download_url("https://github.com/kourosh242/zeroclip/releases/download/v1/a.exe"));
+        assert!(is_trusted_download_url("https://github.com/KOUROSH242/ZEROCLIP/releases/"));
+        // Anything else is refused.
+        assert!(!is_trusted_download_url("https://github.com/Kourosh242/ZeroClip.evil/releases/"));
+        assert!(!is_trusted_download_url("https://github.com/evil/ZeroClip/releases/"));
+        assert!(!is_trusted_download_url("http://github.com/Kourosh242/ZeroClip/releases/"));
+        assert!(!is_trusted_download_url("https://github.com/Kourosh242/ZeroClip-mirror/releases/"));
     }
 }

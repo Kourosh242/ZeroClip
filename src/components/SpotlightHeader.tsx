@@ -26,13 +26,22 @@ export function SpotlightHeader() {
   };
 
   const handleConfirmPanic = async () => {
-    await panicWipe();
     setConfirmPanic(false);
-    showToast(
-      settings.language === "fa"
-        ? "تمام تاریخچه پاکسازی شد! 🔥"
-        : "All history wiped! 🔥"
-    );
+    try {
+      await panicWipe();
+      showToast(
+        settings.language === "fa"
+          ? "تمام تاریخچه پاکسازی شد! 🔥"
+          : "All history wiped! 🔥"
+      );
+    } catch (err) {
+      // Never claim the history was wiped when the backend refused/failed.
+      showToast(
+        settings.language === "fa"
+          ? `پاکسازی انجام نشد: ${String(err)}`
+          : `Wipe failed: ${String(err)}`
+      );
+    }
   };
 
   return (

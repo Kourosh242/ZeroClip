@@ -25,6 +25,27 @@ pub fn fix_zero_alpha(rgba: &mut [u8]) {
     }
 }
 
+/// Composites an RGBA image onto a white background and returns RGB pixels.
+fn flatten_on_white(img: &DynamicImage) -> image::RgbImage {
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let mut out = image::RgbImage::new(w, h);
+    for (x, y, px) in rgba.enumerate_pixels() {
+        let a = px[3] as u32;
+        let inv = 255 - a;
+        out.put_pixel(
+            x,
+            y,
+            image::Rgb([
+                ((px[0] as u32 * a + 255 * inv) / 255) as u8,
+                ((px[1] as u32 * a + 255 * inv) / 255) as u8,
+                ((px[2] as u32 * a + 255 * inv) / 255) as u8,
+            ]),
+        );
+    }
+    out
+}
+
 pub fn process_rgba(width: u32, height: u32, mut rgba: Vec<u8>) -> Result<ProcessedImage, String> {
     fix_zero_alpha(&mut rgba);
     let buffer = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(width, height, rgba)
@@ -35,9 +56,12 @@ pub fn process_rgba(width: u32, height: u32, mut rgba: Vec<u8>) -> Result<Proces
         .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
         .map_err(|e| format!("PNG encode error: {}", e))?;
 
-    let thumb = DynamicImage::ImageRgba8(buffer)
-        .thumbnail(THUMB_MAX, THUMB_MAX)
-        .to_rgb8();
+    // JPEG has no alpha channel. `to_rgb8()` would drop it and leave the raw RGB
+    // values of transparent pixels, which for most PNG logos are 0,0,0 - a
+    // transparent logo showed up on a black square. Flattening onto white first
+    // matches how the image looks in Explorer and in the apps it is pasted into.
+    let thumb_rgba = DynamicImage::ImageRgba8(buffer).thumbnail(THUMB_MAX, THUMB_MAX);
+    let thumb = flatten_on_white(&thumb_rgba);
     let mut jpg: Vec<u8> = Vec::new();
     DynamicImage::ImageRgb8(thumb)
         .write_to(&mut Cursor::new(&mut jpg), ImageFormat::Jpeg)

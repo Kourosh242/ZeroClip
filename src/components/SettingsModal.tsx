@@ -75,7 +75,16 @@ export function SettingsModal() {
         } else {
           await disable();
         }
-      } catch {}
+      } catch (err) {
+        // Do not close the dialog on a silent failure: the user would believe the
+        // "start with Windows" switch was saved when it was not.
+        setUpdateError(
+          settings.language === "fa"
+            ? `ذخیرهٔ اجرای خودکار ناموفق بود: ${String(err)}`
+            : `Could not save "start with Windows": ${String(err)}`
+        );
+        return;
+      }
     }
     setSettingsOpen(false);
   };
@@ -103,6 +112,14 @@ export function SettingsModal() {
     } catch (err) {
       setUpdateError(String(err));
       setDownloading(false);
+      // The pending update was consumed by the failed attempt. Ask the feed
+      // again so a second click does not fail with "no update has been checked".
+      try {
+        const res = await invoke<UpdateCheckResult>("check_for_updates_smart");
+        setUpdateResult(res);
+      } catch {
+        // Keep the original download error, which is the one that matters.
+      }
     }
   };
 

@@ -43,24 +43,35 @@
 !define MUI_DIRECTORYPAGE_TEXT_DESTINATION "Destination folder"
 
 ; ---------------------------------------------------------------------------
-; 3. Uninstall: optional data removal (unchanged behaviour, kept for /UPDATE)
+; 3. Uninstall: leave the data alone
 ; ---------------------------------------------------------------------------
+; Nothing is done here on purpose. Two things were wrong in earlier versions:
+;
+;  * The template already draws a `Delete app data` checkbox on the uninstaller's
+;    confirmation page (pages/uninstall-confirm.nsh) and removes
+;    `%APPDATA%\<identifier>` and `%LOCALAPPDATA%\<identifier>` when it is ticked
+;    (`$DeleteAppDataCheckboxState`, installer.nsi). A second prompt here asked the
+;    same question again.
+;  * That second prompt had no timeout (`/SD`) and no silent-mode check, so a
+;    silent or passive uninstall could block forever waiting for an answer that
+;    nobody can give. It also fired during a *manual* upgrade: choosing "uninstall
+;    before installing" on the reinstall page runs `uninstall.exe` without
+;    `/UPDATE` (reinstall.nsh appends it only when `$UpdateMode = 1`), so the old
+;    uninstaller would ask "delete the history?" in the middle of an upgrade.
+;  * The registry value below never removed the encryption key: the `keyring`
+;    crate stores a **generic credential** in the Windows Credential Manager, not
+;    a registry value. For `Entry::new("com.kourosh242.zeroclip", "master_key")`
+;    keyring's Windows backend uses the credential *target name*
+;    `master_key.com.kourosh242.zeroclip` (keyring-rs `src/windows.rs`: "the
+;    concatenated string `username.service`"). That lives in
+;    `%APPDATA%\Microsoft\Credentials` (DPAPI-protected), not in
+;    `Software\Microsoft\Windows\CurrentVersion\Credentials`.
+;
+; Deleting the master key from an installer script is also the wrong place for it:
+; NSIS cannot decrypt and delete a Credential Manager entry, and a failed guess
+; would be misleading. Leaving a stale key behind is harmless (the database it
+; protected is gone), while deleting the wrong thing is not. Users who moved the
+; app's data aside can remove the entry from Control Panel -> Credential Manager
+; -> Windows Credentials (target `master_key.com.kourosh242.zeroclip`).
 !macro NSIS_HOOK_POSTUNINSTALL
-  ; `$UpdateMode` is declared by the Tauri NSIS template (tauri-cli >= 2.x) and set
-  ; by the updater's `/UPDATE` flag. Never make the updater wait for an answer:
-  ; in update mode the template keeps `%APPDATA%\com.kourosh242.zeroclip` and the
-  ; Credential Manager key, so history and the encryption key survive the update.
-  StrCmp $UpdateMode "1" un_skip_data_delete
-
-  MessageBox MB_YESNO|MB_ICONQUESTION "Do you want to permanently delete your encrypted ZeroClip clipboard history and settings?$\r$\nآیا می‌خواهید تاریخچه رمزنگاری‌شده کلیپ‌بورد و تنظیمات ZeroClip را برای همیشه پاک کنید؟" IDNO un_skip_data_delete
-    RMDir /r "$APPDATA\com.kourosh242.zeroclip"
-    RMDir /r "$LOCALAPPDATA\com.kourosh242.zeroclip"
-    ; Master key: the Windows Credential Manager entry is written by the `keyring`
-    ; crate for service "com.kourosh242.zeroclip", user "master_key". The exact
-    ; on-disk blob name/target below is NOT verified by the app's tests; if a
-    ; future keyring version renames it, the entry stays and must be removed
-    ; manually (Settings -> Credentials / "Windows Credentials").
-    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Credentials\com.kourosh242.zeroclip" "master_key"
-
-  un_skip_data_delete:
 !macroend

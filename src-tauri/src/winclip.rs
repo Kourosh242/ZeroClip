@@ -9,7 +9,7 @@
 use std::ptr::null_mut;
 use std::sync::OnceLock;
 use std::time::Duration;
-use windows_sys::Win32::Foundation::{CloseHandle, HWND, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner,
     GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
@@ -21,10 +21,10 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 use windows_sys::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
-use windows_sys::Win32::System::ProcessStatus::GetModuleBaseNameW;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, SetProcessWorkingSetSize, PROCESS_QUERY_INFORMATION,
-    PROCESS_SET_QUOTA, PROCESS_VM_READ,
+    GetCurrentProcess, OpenProcess, QueryFullProcessImageNameW, SetProcessWorkingSetSize,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_QUERY_INFORMATION,
+    PROCESS_SET_QUOTA,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
@@ -127,18 +127,41 @@ unsafe fn process_name_of_window(hwnd: HWND) -> Option<String> {
     if pid == 0 {
         return None;
     }
-    let handle = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid);
+    // `PROCESS_VM_READ` (what `GetModuleBaseNameW` needs) is refused for elevated
+    // and protected processes, so a password manager running as Administrator made
+    // this return `None` and its name silently disappeared from matching against
+    // the excluded-apps list. `PROCESS_QUERY_LIMITED_INFORMATION` works across
+    // integrity levels (it is the documented flag for this job), and
+    // `QueryFullProcessImageNameW` then gives the path, from which only the file
+    // name is kept.
+    let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
     if handle.is_null() {
+        // Fall back once: some very old/odd processes only answer the wider query.
+        let wide = OpenProcess(PROCESS_QUERY_INFORMATION, 0, pid);
+        if wide.is_null() {
+            return None;
+        }
+        let name = image_name_of(wide);
+        CloseHandle(wide);
+        return name;
+    }
+    let name = image_name_of(handle);
+    CloseHandle(handle);
+    name
+}
+
+/// File name (last path component) of the executable behind `handle`.
+fn image_name_of(handle: HANDLE) -> Option<String> {
+    let mut buf = [0u16; 1024];
+    let mut len: u32 = buf.len() as u32;
+    let ok = unsafe {
+        QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len)
+    };
+    if ok == 0 || len == 0 {
         return None;
     }
-    let mut buf = [0u16; 260];
-    let len = GetModuleBaseNameW(handle, std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32);
-    CloseHandle(handle);
-    if len > 0 {
-        Some(String::from_utf16_lossy(&buf[..len as usize]))
-    } else {
-        None
-    }
+    let path = String::from_utf16_lossy(&buf[..len as usize]);
+    path.rsplit(['\\', '/']).next().map(|s| s.to_string())
 }
 
 /// Executable name of the window that owns the clipboard (e.g. `KeePass.exe`).
