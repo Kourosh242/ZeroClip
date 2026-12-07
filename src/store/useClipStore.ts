@@ -220,14 +220,20 @@ export const useClipStore = create<ClipState>((set, get) => ({
   },
 
   transformItemInPlace: async (id, action) => {
-    const updated = await invoke<ClipboardItem>("transform_clipboard_item", {
-      id,
-      action,
-    });
-    set((state) => ({
-      items: state.items.map((it) => (it.id === id ? updated : it)),
-    }));
-    get().showToast(i18n.t("toast.transformed"));
+    // The command returns `{ item, duplicate }`: `duplicate` is true when an
+    // identical item already existed, so the history row was left untouched and
+    // only the clipboard changed.
+    const res = await invoke<{ item: ClipboardItem; duplicate: boolean }>(
+      "transform_clipboard_item",
+      { id, action }
+    );
+    // The item can change category (a bank card becomes plain text) or vanish
+    // from the active filter (e.g. the "Bank cards" tab), so re-read the list
+    // instead of patching a single card.
+    await get().fetchItems();
+    get().showToast(
+      i18n.t(res.duplicate ? "toast.transformedDuplicate" : "toast.transformed")
+    );
   },
 
   hideWindow: async () => {

@@ -1,6 +1,6 @@
 [package]
 name = "zeroclip"
-version = "1.4.0"
+version = "1.5.0"
 description = "Ultra-fast, zero-bloat, AES-256 encrypted Clipboard Manager for Windows 10/11"
 authors = ["Kourosh242"]
 edition = "2021"

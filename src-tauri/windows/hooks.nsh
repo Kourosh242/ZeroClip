@@ -1,5 +1,15 @@
+; ZeroClip NSIS hooks.
+;
+; `NSIS_HOOK_*` macros are called by the Tauri NSIS template
+; (crates/tauri-bundler/src/bundle/windows/nsis/installer.nsi).
+; This file is included at the top of the generated installer.nsi, before the
+; pages are declared, so defines made here reach the page macros.
+
+; ---------------------------------------------------------------------------
+; 1. Close a running instance before install/uninstall
+; ---------------------------------------------------------------------------
 !macro NSIS_HOOK_PREINSTALL
-  ; Gracefully close any running ZeroClip.exe before installing/updating
+  ; Gracefully close any running ZeroClip.exe before installing/updating.
   nsExec::ExecToLog 'taskkill /F /IM ZeroClip.exe /T'
 !macroend
 
@@ -10,6 +20,31 @@
   ; (HKCU\...\Run\${PRODUCTNAME}) when the uninstaller runs outside `/UPDATE`.
 !macroend
 
+; ---------------------------------------------------------------------------
+; 2. Install folder selection (reported: "Browse does not work / path is ignored")
+; ---------------------------------------------------------------------------
+; What this file can and cannot change (read from tauri-cli 2.13's
+; `installer.nsi` and NSIS MUI2's `Pages/Directory.nsh`):
+;
+;  * The picker belongs to NSIS's own directory page and cannot be disabled by
+;    the app, so "Browse" does open a dialog — `SHBrowseForFolder`, the old tree
+;    without an address bar or drive dropdown. On Windows 11 that looks broken
+;    and getting to another drive is near impossible.
+;  * A path the user types *is* honoured and is written to
+;    `${MANUPRODUCTKEY}` by `installer.nsi`, so later updates keep that folder
+;    (`RestorePreviousInstallLocation`). Only a folder setup cannot write is
+;    rejected, and NSIS's default `DirVerify auto` keeps "Next" disabled there.
+;
+; So the useful change here is to tell the user they can type the path. This
+; file is included before the pages are declared (installer.nsi line 49), which
+; is what makes the defines below reach `!insertmacro MUI_PAGE_DIRECTORY`
+; (MUI2's defaults are `!ifndef`-guarded, so they do not overwrite them).
+!define MUI_DIRECTORYPAGE_TEXT_TOP "ZeroClip will be installed in the folder below.$\r$\nYou can type any folder (for example D:\Apps\ZeroClip) or click Browse.$\r$\nSetup runs without Administrator rights, so folders such as C:\Program Files are not writable."
+!define MUI_DIRECTORYPAGE_TEXT_DESTINATION "Destination folder"
+
+; ---------------------------------------------------------------------------
+; 3. Uninstall: optional data removal (unchanged behaviour, kept for /UPDATE)
+; ---------------------------------------------------------------------------
 !macro NSIS_HOOK_POSTUNINSTALL
   ; `$UpdateMode` is declared by the Tauri NSIS template (tauri-cli >= 2.x) and set
   ; by the updater's `/UPDATE` flag. Never make the updater wait for an answer:

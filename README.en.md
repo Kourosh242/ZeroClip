@@ -1,10 +1,10 @@
 <div align="center">
   <img src="./app-icon.svg" alt="ZeroClip Logo" width="110" height="110" />
-  <h1>⚡ ZeroClip (v1.4.0)</h1>
+  <h1>⚡ ZeroClip (v1.5.0)</h1>
   <p><strong>Ultra-fast, zero-bloat, AES-256 encrypted Clipboard Manager for Windows 10 & 11</strong></p>
 
   <p>
-    <img src="https://img.shields.io/badge/Version-1.4.0-10B981?style=flat-square" alt="Version" />
+    <img src="https://img.shields.io/badge/Version-1.5.0-10B981?style=flat-square" alt="Version" />
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20(x64%20%26%20x86)-06B6D4?style=flat-square" alt="Platform" />
     <img src="https://img.shields.io/badge/Built%20with-Rust%20%26%20Tauri%20v2-orange?style=flat-square" alt="Tauri" />
     <img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="License" />
@@ -18,7 +18,7 @@
 <!-- TODO: replace with a real screen recording: ./docs/demo.gif -->
 > 🎞️ **Demo GIF:** _placeholder – `docs/demo.gif` (Alt+V → search → Enter → paste an image)._
 
-> ⚠️ **v1.4.0 verification status:** the code compiles, the unit tests pass and the app + installers build on GitHub's Windows runners (CI). The **runtime behaviour has not been verified by CI** — please run [`docs/TESTING.md`](./docs/TESTING.md) on a real Windows machine. Memory numbers below are placeholders until measured.
+> ⚠️ **v1.5.0 verification status:** the code compiles, the unit tests pass and the app + installers build on GitHub's Windows runners (CI). The **runtime behaviour has not been verified by CI** — please run [`docs/TESTING.md`](./docs/TESTING.md) on a real Windows machine. Memory numbers below are placeholders until measured.
 
 ---
 
@@ -61,8 +61,10 @@ Measured values will be published here after benchmarking on a real machine. **D
 
 ## 📥 Download & Install
 Download the latest Windows installer (x64 & x86) from [Releases](https://github.com/Kourosh242/ZeroClip/releases/latest):
-- `ZeroClip_1.4.0_x64-setup.exe` (Windows 10/11 64-bit)
-- `ZeroClip_1.4.0_x86-setup.exe` (Windows 10/11 32-bit)
+- `ZeroClip_1.5.0_x64-setup.exe` (Windows 10/11 64-bit)
+- `ZeroClip_1.5.0_x86-setup.exe` (Windows 10/11 32-bit)
+
+**About the install folder:** setup is **per-user** (no Administrator rights) and defaults to `%LOCALAPPDATA%\ZeroClip`. On the folder page you can **type** any path (for example `D:\Apps\ZeroClip`), including another drive. The chosen path is saved and later updates install there. Folders such as `C:\Program Files` are not writable for a per-user install and cannot be selected. The Browse button is Windows' legacy folder picker, which has no address bar — typing the path is the reliable way to reach another drive.
 
 ## 🔒 Security model
 **ZeroClip protects:**
@@ -102,13 +104,15 @@ npx tauri signer generate --ci -w ~/.zeroclip-secrets/zeroclip.key   # asks for 
    only checks that the key is non-empty).
 3. Back up `zeroclip.key` + its password **offline** (password manager / encrypted USB).
    Never commit them; `.gitignore` covers `.tauri/`, `.secrets/`, `.zeroclip-secrets/`, `*.key`.
-4. Tag a release (`git tag v1.4.0 && git push origin v1.4.0`). The workflow builds and
+4. Tag a release (`git tag v1.5.0 && git push origin v1.5.0`). The workflow builds and
    signs both architectures, publishes the installers + `.sig` files + `latest.json`, and
    `verify-update-feed` fails if either `windows-x86_64` or `windows-i686` has no signature.
 </details>
 
-## 🚀 What's New in v1.4.0
-- **Native image & file paste:** images are written to the clipboard as bitmaps (not as base64 text) and files as `CF_HDROP`; **Save Image** button; right-click menu.
+## 🚀 What's New in v1.5.0
+- **Installer & paste fixes:** the install folder page says you can type any path (the legacy Browse dialog has no address bar), paste now returns focus to the window you came from before sending `Ctrl+V`, Quick Actions no longer shows stale text, and the database file no longer grows forever.
+- **Honest hotkey hint:** the search box no longer claims the shortcut is `Alt+V` — it is whatever you set in Settings.
+- **v1.4.0 highlights:** native image & file paste; images are written to the clipboard as bitmaps (not as base64 text) and files as `CF_HDROP`; **Save Image** button; right-click menu.
 - **Lower memory:** the UI only receives a ≤320 px thumbnail; the full image is an encrypted blob that never passes through the WebView. Clipboard changes are detected with `GetClipboardSequenceNumber` (no more re-encoding every 250 ms), the WebView2 is put into low-memory mode and the working set is trimmed whenever the window is hidden.
 - **WebView2 lock-down:** the browser context menu, status bar and zoom control are disabled; browser accelerator keys and devtools are disabled in release; `Ctrl+P` pins the item on any keyboard layout. ZeroClip's own right-click menu replaced the native one. (Native *print dialogs* and *downloads* are not guaranteed to be blocked by WebView2 settings — the keyboard shortcuts that normally open them are intercepted, which is a different thing.)
 - **Security fixes:** master key is never overwritten on a transient keyring error, bank-card metadata is encrypted, content hashes are keyed (HMAC), password-manager formats are honoured, Ghost Mode no longer leaks, signed updates.

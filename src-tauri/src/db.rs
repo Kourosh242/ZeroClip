@@ -398,7 +398,28 @@ impl Database {
             .map_err(sqle)?;
         conn.execute("DELETE FROM clipboard_items WHERE id = ?1", params![id])
             .map_err(sqle)?;
+        self.reclaim_space_if_bloated(&conn);
         Ok(())
+    }
+
+    /// Frees the pages a `DELETE` left behind, but only when the file is much
+    /// larger than the data it holds.
+    ///
+    /// SQLite does not return freed pages to the filesystem (measured on a WAL
+    /// database: `218368` -> `424368` bytes after deleting the only row), so a
+    /// history that churns would grow without bound. `VACUUM` rewrites the whole
+    /// file, so it must not run on every delete: only when free pages dominate.
+    fn reclaim_space_if_bloated(&self, conn: &rusqlite::Connection) {
+        let freed: i64 = conn
+            .query_row("SELECT freelist_count FROM pragma_freelist_count", [], |r| r.get(0))
+            .unwrap_or(0);
+        let total: i64 = conn
+            .query_row("SELECT page_count FROM pragma_page_count", [], |r| r.get(0))
+            .unwrap_or(0);
+        // ~1 MiB at the default page size; below that the win is not worth a rewrite.
+        if freed > 256 && freed * 4 > total {
+            let _ = conn.execute_batch("VACUUM;");
+        }
     }
 
     pub fn clear_all(&self) -> Result<(), String> {

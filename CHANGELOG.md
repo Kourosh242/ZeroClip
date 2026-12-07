@@ -1,5 +1,52 @@
 # Changelog
 
+## [1.5.0] - 2026-12-06
+
+> **Verification status.** The frontend was type-checked and built (`tsc --noEmit`,
+> `vite build`). The Rust and NSIS changes in this release were **not** compiled in
+> the author's sandbox (no Rust/NSIS toolchain available); they are validated by the
+> CI bundle job on the pull request. Runtime behaviour is covered by the manual
+> checklist in [`docs/TESTING.md`](./docs/TESTING.md).
+
+### Fixed
+- **Clipboard hint no longer lies about the hotkey:** the history search box said
+  `جستجو... (Alt+V)` / `Search... (Alt+V)`. The shortcut is configurable, so the
+  hint was wrong for anyone who changed it. The hotkey text was removed from both
+  placeholders (Persian and English).
+- **Installer: choosing a folder is now explained and safe.** Setup uses NSIS's own
+  directory page; its Browse dialog is the legacy `SHBrowseForFolder` tree (no
+  address bar, no drive list), which on Windows 11 looks broken. The page now says
+  that a path can be typed directly, including another drive, and that a per-user
+  install cannot write to `C:\Program Files`. Paths that setup cannot write are
+  rejected by NSIS before the install starts instead of being silently ignored.
+- **Quick Actions could show stale text after copying.** When the transformed text
+  already existed in the history, the row was correctly left alone, but the UI kept
+  the *old* card content next to a "copied" toast. The command now reports whether
+  the text was a duplicate, the store refreshes the list after the transform (the
+  category can change, e.g. a bank card becomes plain text), and the specific
+  "an identical item already exists" toast is shown.
+- **Paste could land in the wrong window (or nowhere).** `paste_item_by_id` hid the
+  window and sent `Ctrl+V` after a fixed 80 ms delay, without checking where focus
+  went. The window that was in front when ZeroClip was opened is now remembered, and
+  focus is handed back to it *before* ZeroClip hides (the only order Windows allows
+  `SetForegroundWindow` from the active app), then `Ctrl+V` is sent once that window
+  really owns the foreground (bounded 300 ms wait, off the UI thread).
+- **The database file grew and never shrank.** SQLite does not return pages freed by
+  `DELETE` to the filesystem; measured on a WAL database, deleting the only row took
+  the file from `218368` to `424368` bytes. `delete_item` now runs `VACUUM` only when
+  free pages dominate the file (>256 free pages and >25% of all pages), so routine
+  single deletions stay cheap while a churning history no longer leaks disk space.
+  `clear_all` already vacuumed.
+- **Updater: "Download and install" failed after a restart or a WebView reload.**
+  The pending update was held in memory only, so the command returned
+  *"No update has been checked yet"*. It now re-checks the feed (with the same
+  strictly-newer and official-URL validation) when no pending update is in memory.
+
+### Changed
+- **Dead autostart argument removed:** the app was registered at login with
+  `--minimized`, but nothing ever read that flag (the main window is created with
+  `visible: false`, so starting with Windows already means "stay in the tray").
+
 ## [1.4.0] - 2026-12-06
 
 > **Verification status.** Everything below was written before the code was ever

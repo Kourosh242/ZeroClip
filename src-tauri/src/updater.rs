@@ -72,6 +72,30 @@ pub fn is_trusted_download_url(url: &str) -> bool {
     url.starts_with("https://github.com/Kourosh242/ZeroClip/releases/")
 }
 
+/// Asks the feed, then applies every safety rule (strictly newer, official URL).
+/// Returns `None` when there is nothing to install.
+async fn fetch_valid_update(app: &AppHandle) -> Result<Option<Update>, String> {
+    let updater = app
+        .updater()
+        .map_err(|e| format!("Updater unavailable: {}", e))?;
+    let found = updater
+        .check()
+        .await
+        .map_err(|e| format!("Update check failed: {}", e))?;
+
+    let update = match found {
+        Some(u) => u,
+        None => return Ok(None),
+    };
+    if !is_newer_version(&update.current_version, &update.version) {
+        return Ok(None);
+    }
+    if !is_trusted_download_url(update.download_url.as_str()) {
+        return Err("Update rejected: download URL is not an official release URL".to_string());
+    }
+    Ok(Some(update))
+}
+
 #[tauri::command]
 pub async fn check_for_updates_smart(
     app: AppHandle,
@@ -94,23 +118,10 @@ pub async fn check_for_updates_smart(
         *g = None;
     }
 
-    let updater = app.updater().map_err(|e| format!("Updater unavailable: {}", e))?;
-    let found = updater
-        .check()
-        .await
-        .map_err(|e| format!("Update check failed: {}", e))?;
-
-    let update = match found {
+    let update = match fetch_valid_update(&app).await? {
         Some(u) => u,
         None => return Ok(none(current.clone())),
     };
-
-    if !is_newer_version(&update.current_version, &update.version) {
-        return Ok(none(update.version.clone()));
-    }
-    if !is_trusted_download_url(update.download_url.as_str()) {
-        return Err("Update rejected: download URL is not an official release URL".to_string());
-    }
 
     let result = UpdateCheckResult {
         current_version: current,
@@ -133,6 +144,11 @@ pub async fn check_for_updates_smart(
 }
 
 /// Downloads, **verifies the signature**, then runs the installer (the app exits).
+///
+/// If the in-memory pending update is gone (the WebView was reloaded, the app was
+/// restarted, or a previous attempt consumed it) the feed is checked again instead of
+/// failing with "No update has been checked yet": the user pressed "Download and
+/// install" and that is the intent that matters. Every safety check runs either way.
 #[tauri::command]
 pub async fn download_and_install_update(
     app: AppHandle,
@@ -141,8 +157,14 @@ pub async fn download_and_install_update(
     let update = {
         let mut g = pending.0.lock().unwrap_or_else(|e| e.into_inner());
         g.take()
-    }
-    .ok_or_else(|| "No update has been checked yet".to_string())?;
+    };
+    let update = match update {
+        Some(u) => u,
+        None => {
+            let fetched = fetch_valid_update(&app).await?;
+            fetched.ok_or_else(|| "No newer version is available".to_string())?
+        }
+    };
 
     let mut downloaded: u64 = 0;
     let app_for_progress = app.clone();

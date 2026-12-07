@@ -15,7 +15,7 @@ use arboard::{Clipboard, ImageData};
 use db::Database;
 use models::{AppSettings, BankInfo, ClipboardItem, ContentCategory};
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{
@@ -41,6 +41,8 @@ pub struct AppState {
     pub skip_seq: Arc<AtomicU32>,
     /// Set when the global shortcut could not be registered (e.g. taken by another app).
     pub shortcut_error: Mutex<Option<String>>,
+    /// Window that had focus before ZeroClip was shown: the paste target.
+    pub paste_target: Arc<AtomicIsize>,
 }
 
 // ------------------------------------------------------------------ platform shims
@@ -52,6 +54,52 @@ fn clipboard_seq() -> u32 {
 #[cfg(not(windows))]
 fn clipboard_seq() -> u32 {
     0
+}
+
+/// The window that should receive Ctrl+V after an item is picked, or `0` when the
+/// current foreground window is not a real app (taskbar, tray, ZeroClip itself).
+#[cfg(windows)]
+fn paste_target_now() -> isize {
+    let hwnd = winclip::foreground_window();
+    if winclip::is_usable_paste_target(hwnd) {
+        hwnd
+    } else {
+        0
+    }
+}
+#[cfg(not(windows))]
+fn paste_target_now() -> isize {
+    0
+}
+
+#[cfg(windows)]
+fn restore_focus_and_wait(hwnd: isize, timeout_ms: u64) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    let _ = winclip::focus_window(hwnd);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    while std::time::Instant::now() < deadline {
+        if winclip::is_foreground(hwnd) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    winclip::is_foreground(hwnd)
+}
+#[cfg(not(windows))]
+fn restore_focus_and_wait(_hwnd: isize, _timeout_ms: u64) -> bool {
+    false
+}
+
+/// Hands the foreground back to `hwnd` right before ZeroClip hides.
+#[cfg(windows)]
+fn hand_focus_back(hwnd: isize) -> bool {
+    winclip::focus_window(hwnd)
+}
+#[cfg(not(windows))]
+fn hand_focus_back(_hwnd: isize) -> bool {
+    false
 }
 
 #[cfg(windows)]
@@ -96,6 +144,15 @@ fn fatal_error_box(_msg: &str) {}
 // ------------------------------------------------------------------ window handling
 
 fn show_main_window(app: &AppHandle) {
+    // Remember who had focus: after the user picks an item, Ctrl+V must go there,
+    // not to whatever Windows happens to activate.
+    if let Some(state) = app.try_state::<AppState>() {
+        let target = paste_target_now();
+        // Only overwrite a known-good target with another known-good one.
+        if target != 0 {
+            state.paste_target.store(target, Ordering::Relaxed);
+        }
+    }
     if let Some(win) = app.get_webview_window("main") {
         // The WebView must be visible/active again BEFORE the window is shown.
         set_webview_background(app, false);
@@ -290,9 +347,28 @@ fn paste_item_by_id(
     let item = state.db.get_item_by_id(id)?;
     write_item_to_clipboard(&state, &item, variant.as_deref())?;
     drop(item);
+    let target = state.paste_target.load(Ordering::Relaxed);
+    let auto = auto_paste.unwrap_or(true);
+
+    // Order matters: Windows only lets the *current* foreground process hand focus
+    // away (SetForegroundWindow rules), so focus is handed back BEFORE ZeroClip is
+    // hidden - but without blocking the UI thread while waiting for it.
+    let handed_back = if auto {
+        hand_focus_back(target)
+    } else {
+        false
+    };
     hide_main_window(&app);
-    if auto_paste.unwrap_or(true) {
-        std::thread::spawn(simulate_ctrl_v);
+
+    if auto {
+        // Then wait (off the UI thread) until the target really owns the
+        // foreground and send Ctrl+V.
+        std::thread::spawn(move || {
+            if !handed_back || !restore_focus_and_wait(target, 300) {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+            }
+            simulate_ctrl_v();
+        });
     }
     Ok(())
 }
@@ -407,12 +483,19 @@ fn transform_text(text: String, action: String) -> Result<String, String> {
     }
 }
 
+#[derive(serde::Serialize)]
+pub struct TransformResult {
+    item: ClipboardItem,
+    /// True when the transformed text already existed and the row was not rewritten.
+    duplicate: bool,
+}
+
 #[tauri::command]
 fn transform_clipboard_item(
     id: i64,
     action: String,
     state: State<'_, AppState>,
-) -> Result<ClipboardItem, String> {
+) -> Result<TransformResult, String> {
     let item = state.db.get_item_by_id(id)?;
     if matches!(item.category, ContentCategory::Image | ContentCategory::Files) {
         return Err("Text actions are not available for images and files".to_string());
@@ -421,13 +504,17 @@ fn transform_clipboard_item(
     let transformed = transform_text(item.content, action)?;
     let (category, metadata) = classifier::classify_text(&transformed);
 
+    let mut duplicate = false;
     let result = match state
         .db
         .update_item_in_place(id, &transformed, &category, metadata.as_deref())
     {
         Ok(updated) => updated,
         // Another item already holds exactly this text: just copy it, leave the list as is.
-        Err(e) if e == "DUPLICATE" => original,
+        Err(e) if e == "DUPLICATE" => {
+            duplicate = true;
+            original
+        }
         Err(e) => return Err(e),
     };
 
@@ -438,8 +525,18 @@ fn transform_clipboard_item(
     }
 
     let mut out = result;
+    if duplicate {
+        // The clipboard holds `transformed`; showing the old card content next to
+        // the "copied" toast would be inconsistent.
+        out.content = transformed;
+        out.category = category;
+        out.metadata = metadata;
+    }
     out.content = db::truncate_preview(out.content);
-    Ok(out)
+    Ok(TransformResult {
+        item: out,
+        duplicate,
+    })
 }
 
 // ------------------------------------------------------------------ app entry
@@ -452,7 +549,10 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-            Some(vec!["--minimized"]),
+            // No CLI flags: the main window is created hidden (`visible: false`), so
+            // starting with Windows already means "sit in the tray". The old
+            // `--minimized` argument was never read by the app.
+            None,
         ))
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(
@@ -580,6 +680,7 @@ pub fn run() {
                 incognito,
                 skip_seq,
                 shortcut_error: Mutex::new(shortcut_error),
+                paste_target: Arc::new(AtomicIsize::new(0)),
             });
             Ok(())
         })

@@ -26,7 +26,10 @@ use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, SetProcessWorkingSetSize, PROCESS_QUERY_INFORMATION,
     PROCESS_SET_QUOTA, PROCESS_VM_READ,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
+    SetForegroundWindow,
+};
 
 const CF_HDROP: u32 = 15;
 
@@ -255,6 +258,74 @@ pub fn set_file_list(paths: &[String]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Paste target (the window that had focus before ZeroClip was shown)
+// ---------------------------------------------------------------------------
+
+/// HWND of the foreground window, stored as `isize` (0 when there is none).
+pub fn foreground_window() -> isize {
+    unsafe { GetForegroundWindow() as isize }
+}
+
+/// Window class name, used to recognise the shell/taskbar.
+fn window_class(hwnd: isize) -> String {
+    let mut buf = [0u16; 256];
+    let len = unsafe { GetClassNameW(hwnd as _, buf.as_mut_ptr(), buf.len() as i32) };
+    if len <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..len as usize])
+}
+
+/// Can this window be the target of a synthetic Ctrl+V?
+///
+/// Rejects the cases that would send the keystroke nowhere useful: no window, a
+/// hidden/minimised window, our own window (the WebView), and the taskbar or tray
+/// (opening ZeroClip from the tray makes the shell the foreground window).
+pub fn is_usable_paste_target(hwnd: isize) -> bool {
+    if hwnd == 0 || unsafe { IsWindow(hwnd as _) } == 0 {
+        return false;
+    }
+    if unsafe { IsWindowVisible(hwnd as _) } == 0 {
+        return false;
+    }
+    // Never target our own window (the WebView) - pasting into ourselves is a no-op.
+    let mut pid: u32 = 0;
+    unsafe { GetWindowThreadProcessId(hwnd as _, &mut pid) };
+    if pid != 0 && pid == std::process::id() {
+        return false;
+    }
+
+    let class = window_class(hwnd);
+    if class.is_empty() {
+        return false;
+    }
+    // Windows 11 taskbar and the classic tray/menu host.
+    const SHELL_CLASSES: [&str; 5] = [
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+        "Progman",
+        "WorkerW",
+        "NotifyIconOverflowWindow",
+    ];
+    !SHELL_CLASSES.iter().any(|c| class.eq_ignore_ascii_case(c))
+}
+
+/// Gives focus back to `hwnd`. Windows only allows `SetForegroundWindow` from the
+/// process that owns the current foreground window (which ZeroClip is while it is
+/// visible), so this normally succeeds right before we hide.
+pub fn focus_window(hwnd: isize) -> bool {
+    if hwnd == 0 || unsafe { IsWindow(hwnd as _) } == 0 {
+        return false;
+    }
+    unsafe { SetForegroundWindow(hwnd as _) != 0 }
+}
+
+/// True while `hwnd` is the foreground window.
+pub fn is_foreground(hwnd: isize) -> bool {
+    hwnd != 0 && unsafe { GetForegroundWindow() as isize } == hwnd
 }
 
 // ---------------------------------------------------------------------------
