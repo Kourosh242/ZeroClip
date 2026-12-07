@@ -1,0 +1,34 @@
+name: diag
+on:
+  push:
+    branches: [arena/48d0af00-zeroclip]
+permissions:
+  contents: write
+  actions: read
+jobs:
+  d:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: npm ci
+        run: npm ci
+      - name: build frontend
+        run: npm run build
+      - name: cargo check
+        shell: bash
+        run: |
+          cd src-tauri
+          cargo check --message-format=short 2>&1 | tee /tmp/out.txt || true
+          python -c "
+import json,os,urllib.request
+body=open('/tmp/out.txt',encoding='utf-8',errors='replace').read()[-55000:]
+data=json.dumps({'body':'DIAG\n```\n'+body+'\n```'}).encode()
+req=urllib.request.Request(os.environ['GH_URL'],data=data,method='POST',headers={'Authorization':'Bearer '+os.environ['GH_TOKEN'],'Content-Type':'application/json'})
+try:
+    urllib.request.urlopen(req); print('comment ok')
+except Exception as e: print('comment fail',e)
+"
+        env:
+          GH_URL: ${{ github.api_url }}/repos/${{ github.repository }}/commits/${{ github.sha }}/comments
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
