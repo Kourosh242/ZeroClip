@@ -519,7 +519,7 @@ fn transform_clipboard_item(
     };
 
     if let Ok(mut cb) = Clipboard::new() {
-        if cb.set_text(transformed).is_ok() {
+        if cb.set_text(transformed.clone()).is_ok() {
             state.skip_seq.store(clipboard_seq(), Ordering::Relaxed);
         }
     }
