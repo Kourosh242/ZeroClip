@@ -142,6 +142,13 @@ impl Database {
             collected
         };
 
+        // The version marker must be part of the same transaction as the row
+        // changes. It used to be written *after* `COMMIT`, and the result of both
+        // statements was ignored: quitting in between meant the next start ran the
+        // migration again on already-migrated rows - image rows (which no longer
+        // start with `data:image/png;base64,`) were deleted and metadata was
+        // encrypted a second time. Writing the marker last, inside the
+        // transaction, makes the migration all-or-nothing.
         let _ = conn.execute_batch("BEGIN IMMEDIATE");
         for id in &ids {
             let row: Result<(String, String, Option<String>), rusqlite::Error> = conn.query_row(
@@ -180,9 +187,16 @@ impl Database {
                 let _ = conn.execute("DELETE FROM clipboard_items WHERE id = ?1", params![id]);
             }
         }
-        let _ = conn.execute_batch("COMMIT");
-        conn.execute_batch(&format!("PRAGMA user_version = {};", SCHEMA_VERSION))
-            .map_err(sqle)?;
+        // `PRAGMA user_version` is transactional in SQLite: it is rolled back with
+        // the surrounding transaction.
+        let marked = conn
+            .execute_batch(&format!("PRAGMA user_version = {};", SCHEMA_VERSION))
+            .is_ok();
+        let committed = marked && conn.execute_batch("COMMIT").is_ok();
+        if !committed {
+            let _ = conn.execute_batch("ROLLBACK");
+            return Err("Migration failed and was rolled back".to_string());
+        }
         if !ids.is_empty() {
             // Purge legacy plaintext metadata / hashes from free pages and the WAL.
             let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
@@ -398,7 +412,28 @@ impl Database {
             .map_err(sqle)?;
         conn.execute("DELETE FROM clipboard_items WHERE id = ?1", params![id])
             .map_err(sqle)?;
+        self.reclaim_space_if_bloated(&conn);
         Ok(())
+    }
+
+    /// Frees the pages a `DELETE` left behind, but only when the file is much
+    /// larger than the data it holds.
+    ///
+    /// SQLite does not return freed pages to the filesystem (measured on a WAL
+    /// database: `218368` -> `424368` bytes after deleting the only row), so a
+    /// history that churns would grow without bound. `VACUUM` rewrites the whole
+    /// file, so it must not run on every delete: only when free pages dominate.
+    fn reclaim_space_if_bloated(&self, conn: &rusqlite::Connection) {
+        let freed: i64 = conn
+            .query_row("SELECT freelist_count FROM pragma_freelist_count", [], |r| r.get(0))
+            .unwrap_or(0);
+        let total: i64 = conn
+            .query_row("SELECT page_count FROM pragma_page_count", [], |r| r.get(0))
+            .unwrap_or(0);
+        // ~1 MiB at the default page size; below that the win is not worth a rewrite.
+        if freed > 256 && freed * 4 > total {
+            let _ = conn.execute_batch("VACUUM;");
+        }
     }
 
     pub fn clear_all(&self) -> Result<(), String> {
@@ -447,24 +482,48 @@ impl Database {
         let q = query
             .map(|s| s.trim().to_lowercase())
             .filter(|s| !s.is_empty());
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, encrypted_content, content_hash, category, is_pinned, metadata, expires_at, created_at, updated_at
-                 FROM clipboard_items
-                 ORDER BY is_pinned DESC, updated_at DESC, id DESC",
-            )
+        // Read all candidate rows in one short pass, then decrypt *without* holding
+        // the SQLite lock: the clipboard monitor needs that lock every 250 ms, and a
+        // search used to hold it for the whole decrypt-by-decrypt walk of the
+        // history (worse on CPUs without AES-NI).
+        //
+        // Images carry a thumbnail data URI in `encrypted_content`; they can never
+        // match a text search, so when a query is present they are skipped by the
+        // category column before any decryption happens.
+        let search = q.clone();
+        let raw: Vec<(i64, String, String, String, i64, Option<String>, Option<i64>, i64, i64)> = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, encrypted_content, content_hash, category, is_pinned, metadata, expires_at, created_at, updated_at
+                     FROM clipboard_items
+                     ORDER BY is_pinned DESC, updated_at DESC, id DESC",
+                )
+                .map_err(sqle)?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                ))
+            })
             .map_err(sqle)?;
-        let mut rows = stmt.query([]).map_err(sqle)?;
+            rows.filter_map(|r| r.ok()).collect()
+        };
 
         let mut items: Vec<ClipboardItem> = Vec::new();
-        while let Some(row) = rows.next().map_err(sqle)? {
+        for (id, encrypted, hash, cat_str, pinned, meta, expires, created, updated) in raw {
             if items.len() >= limit {
                 break;
             }
-            let cat_str: String = row.get(3).map_err(sqle)?;
             let category = ContentCategory::parse_category(&cat_str);
-            let is_pinned = row.get::<_, i64>(4).map_err(sqle)? != 0;
+            let is_pinned = pinned != 0;
             match filter {
                 None | Some("all") | Some("") => {}
                 Some("pinned") => {
@@ -478,14 +537,17 @@ impl Database {
                     }
                 }
             }
-            let encrypted: String = row.get(1).map_err(sqle)?;
+            if search.is_some() && category == ContentCategory::Image {
+                // An image's stored content is a thumbnail data URI, never searchable.
+                continue;
+            }
             // Rows that cannot be decrypted are skipped (never shown or pasted as text).
             let content = match self.crypto.decrypt(&encrypted) {
                 Ok(c) => c,
                 Err(_) => continue,
             };
-            if let Some(q) = &q {
-                if category == ContentCategory::Image || !content.to_lowercase().contains(q.as_str()) {
+            if let Some(q) = &search {
+                if !content.to_lowercase().contains(q.as_str()) {
                     continue;
                 }
             }
@@ -495,15 +557,15 @@ impl Database {
                 truncate_preview(content)
             };
             items.push(ClipboardItem {
-                id: row.get(0).map_err(sqle)?,
+                id,
                 content,
-                content_hash: row.get(2).map_err(sqle)?,
+                content_hash: hash,
                 category,
                 is_pinned,
-                metadata: self.dec_meta(row.get(5).map_err(sqle)?),
-                expires_at: row.get(6).map_err(sqle)?,
-                created_at: row.get(7).map_err(sqle)?,
-                updated_at: row.get(8).map_err(sqle)?,
+                metadata: self.dec_meta(meta),
+                expires_at: expires,
+                created_at: created,
+                updated_at: updated,
             });
         }
         Ok(items)

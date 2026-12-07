@@ -151,6 +151,67 @@ fn regexes() -> &'static Regexes {
     })
 }
 
+/// True when `needle` appears in `haystack` at the start of a token: the previous
+/// character must not be a letter or a digit, so `let ` does not match `wallet `
+/// and `class ` does not match `classic `. Punctuation-only markers (`=>`,
+/// `printf(`) are matched as-is because their first character cannot be part of a
+/// word.
+fn contains_at_token_start(haystack: &str, needle: &str) -> bool {
+    let starts_word = needle
+        .chars()
+        .next()
+        .map(|c| c.is_alphanumeric() || c == '<' || c == '#' || c == 'p')
+        .unwrap_or(false);
+    if !starts_word {
+        return haystack.contains(needle);
+    }
+    let mut from = 0usize;
+    while let Some(pos) = haystack[from..].find(needle) {
+        let abs = from + pos;
+        let at_word_start = haystack[..abs]
+            .chars()
+            .next_back()
+            .map(|c| !c.is_alphanumeric())
+            .unwrap_or(true);
+        if at_word_start {
+            return true;
+        }
+        from = abs + needle.len();
+    }
+    false
+}
+
+/// Every maximal run of ASCII digits in `text`.
+fn digit_runs(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start: Option<usize> = None;
+    for (i, c) in text.char_indices() {
+        if c.is_ascii_digit() {
+            if start.is_none() {
+                start = Some(i);
+            }
+        } else if let Some(s) = start.take() {
+            out.push(&text[s..i]);
+        }
+    }
+    if let Some(s) = start {
+        out.push(&text[s..]);
+    }
+    out
+}
+
+/// Words that make a 4-5 digit number an actual one-time code rather than a
+/// year, a price or an order number. English is matched case-insensitively
+/// (the caller lowercases), Persian/Arabic forms are matched as written.
+fn has_otp_context(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    const MARKERS: [&str; 14] = [
+        "otp", "code", "رمز", "کد", "پین", "pin", "verification", "verify", "تایید",
+        "تأیید", "یکبار", "یک‌بار", "one-time", "one time",
+    ];
+    MARKERS.iter().any(|m| lower.contains(m))
+}
+
 pub fn classify_text(text: &str) -> (ContentCategory, Option<String>) {
     let trimmed = text.trim();
 
@@ -188,22 +249,79 @@ pub fn classify_text(text: &str) -> (ContentCategory, Option<String>) {
         }
     }
 
-    // 5. Sensitive / OTP (4-8 digits)
+    // 5. Sensitive / OTP.
+    //
+    // A bare 4-8 digit number is not enough: years (`2026`), amounts (`125000`),
+    // order numbers and percentages were all classified as OTP and then deleted by
+    // the default 60 s auto-burn. A real one-time code is either
+    //
+    //  * a 6-8 digit run on its own (the usual OTP length), or
+    //  * any 4-6 digit run next to OTP wording (`code`, `otp`, `کد`, `رمز`, ...),
+    //    which is what a copied "Your verification code: 8351" looks like.
+    //
+    // A plain 1900-2100 year and numbers with thousand separators never count.
     let normalized_digits = normalize_persian_digits(trimmed);
-    if (4..=8).contains(&normalized_digits.len())
-        && normalized_digits.chars().all(|c| c.is_ascii_digit())
-    {
-        return (ContentCategory::SensitiveOtp, Some(r#"{"kind":"otp"}"#.to_string()));
+    let otp_context = has_otp_context(trimmed);
+    for run in digit_runs(&normalized_digits) {
+        if !(4..=8).contains(&run.len()) {
+            continue;
+        }
+        let is_year = run.len() == 4
+            && run
+                .parse::<u32>()
+                .map(|y| (1900..=2100).contains(&y))
+                .unwrap_or(false);
+        if is_year {
+            continue;
+        }
+        // A bare run must be the whole clipboard text, otherwise "125000" inside
+        // any longer sentence would be burned as a secret.
+        let whole = run.len() == normalized_digits.len();
+        // A rounded number is a price/amount, not a code: 125000, 500000, 1000000.
+        // Real OTPs have no such structure.
+        let is_round = run.trim_end_matches('0').len() <= run.len().saturating_sub(3);
+        if is_round && !otp_context {
+            continue;
+        }
+        let strong_length = run.len() >= 6;
+        if whole && (strong_length || otp_context) {
+            return (
+                ContentCategory::SensitiveOtp,
+                Some(r#"{"kind":"otp"}"#.to_string()),
+            );
+        }
+        if !whole && otp_context && run.len() >= 4 {
+            return (
+                ContentCategory::SensitiveOtp,
+                Some(r#"{"kind":"otp"}"#.to_string()),
+            );
+        }
     }
 
-    // 6. Code heuristics
+    // 6. Code heuristics.
+    //
+    // A single substring match was far too loose: English prose that happens to
+    // contain "wallet", "classic", "importantly" or "return" was labelled Code,
+    // because "let ", "class " and "return " were searched as plain substrings.
+    // Two cheap guards keep the useful cases:
+    //  * keywords must sit on a token boundary (`let ` inside `wallet` does not
+    //    count),
+    //  * at least two *different* markers must be present, which prose almost never
+    //    satisfies but any real snippet does.
     let code_markers = [
         "fn ", "pub fn ", "const ", "let ", "var ", "function ", "import ", "export ",
         "class ", "struct ", "impl ", "SELECT ", "INSERT ", "UPDATE ", "DELETE ",
         "<!DOCTYPE", "<html", "def ", "async def ", "return ", "=>", "package ",
+        "#include", "public static", "console.log", "printf(",
     ];
-    if trimmed.contains('\n') && code_markers.iter().any(|m| trimmed.contains(m)) {
-        return (ContentCategory::Code, None);
+    if trimmed.contains('\n') {
+        let hits = code_markers
+            .iter()
+            .filter(|m| contains_at_token_start(trimmed, m))
+            .count();
+        if hits >= 2 {
+            return (ContentCategory::Code, None);
+        }
     }
 
     (ContentCategory::Text, None)
@@ -232,5 +350,48 @@ mod tests {
     fn otp_and_link_still_work() {
         assert_eq!(classify_text("482915").0, ContentCategory::SensitiveOtp);
         assert_eq!(classify_text("https://example.com/a").0, ContentCategory::Link);
+    }
+
+    #[test]
+    fn years_and_prices_are_not_otp() {
+        // These were all treated as OTP and destroyed by the 60 s auto-burn.
+        for v in ["2026", "1404", "125000", "1,250,000", "500000", "1000000"] {
+            let (c, _) = classify_text(v);
+            assert_ne!(c, ContentCategory::SensitiveOtp, "{} must not be OTP", v);
+        }
+        // A code-shaped 6-digit number still is one.
+        assert_eq!(classify_text("482915").0, ContentCategory::SensitiveOtp);
+    }
+
+    #[test]
+    fn short_codes_need_otp_wording() {
+        // A bare 4-5 digit number is ambiguous (year, price, order number) ...
+        assert_ne!(classify_text("8351").0, ContentCategory::SensitiveOtp);
+        // ... but it is an OTP when the clipboard text says so.
+        assert_eq!(
+            classify_text("Your verification code: 8351").0,
+            ContentCategory::SensitiveOtp
+        );
+        assert_eq!(classify_text("کد یکبار مصرف: ۴۲۸۱").0, ContentCategory::SensitiveOtp);
+        // 6-8 digits stay automatic: that is the usual OTP shape.
+        assert_eq!(classify_text("482915").0, ContentCategory::SensitiveOtp);
+        assert_eq!(classify_text("12345678").0, ContentCategory::SensitiveOtp);
+        // Numbers inside prose are not burned unless the wording says "code".
+        assert_ne!(
+            classify_text("Order 482915 was shipped").0,
+            ContentCategory::SensitiveOtp
+        );
+    }
+
+    #[test]
+    fn prose_is_not_code() {
+        // "wallet" and an email-style sentence used to be labelled Code.
+        let mail = "Hi,\nPlease send the wallet address before Friday.\nThanks";
+        assert_ne!(classify_text(mail).0, ContentCategory::Code, "{:?}", mail);
+        let prose = "I need to return the package and import the photos";
+        assert_ne!(classify_text(prose).0, ContentCategory::Code);
+        // A real snippet still is code (several markers on their own tokens).
+        let code = "fn main() {\n    let x = 1;\n    return x;\n}";
+        assert_eq!(classify_text(code).0, ContentCategory::Code);
     }
 }

@@ -68,8 +68,48 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
 }
 
 /// Installers may only come from the project's GitHub releases over HTTPS.
+///
+/// The host, owner and repository are compared case-insensitively: GitHub treats
+/// them that way, and a `Kourosh242` vs `kourosh242` mismatch would otherwise
+/// reject every genuine update. The rest of the path (which decides *what* is
+/// downloaded) must still match exactly, so this stays a host-and-repository
+/// check and not a loose "contains".
 pub fn is_trusted_download_url(url: &str) -> bool {
-    url.starts_with("https://github.com/Kourosh242/ZeroClip/releases/")
+    const PREFIX: &str = "https://github.com/";
+    let Some(rest) = url.strip_prefix(PREFIX) else {
+        return false;
+    };
+    let mut parts = rest.splitn(3, '/');
+    let owner = parts.next().unwrap_or("");
+    let repo = parts.next().unwrap_or("");
+    let tail = parts.next().unwrap_or("");
+    owner.eq_ignore_ascii_case("kourosh242")
+        && repo.eq_ignore_ascii_case("zeroclip")
+        && (tail.is_empty() || tail.starts_with("releases/"))
+}
+
+/// Asks the feed, then applies every safety rule (strictly newer, official URL).
+/// Returns `None` when there is nothing to install.
+async fn fetch_valid_update(app: &AppHandle) -> Result<Option<Update>, String> {
+    let updater = app
+        .updater()
+        .map_err(|e| format!("Updater unavailable: {}", e))?;
+    let found = updater
+        .check()
+        .await
+        .map_err(|e| format!("Update check failed: {}", e))?;
+
+    let update = match found {
+        Some(u) => u,
+        None => return Ok(None),
+    };
+    if !is_newer_version(&update.current_version, &update.version) {
+        return Ok(None);
+    }
+    if !is_trusted_download_url(update.download_url.as_str()) {
+        return Err("Update rejected: download URL is not an official release URL".to_string());
+    }
+    Ok(Some(update))
 }
 
 #[tauri::command]
@@ -94,23 +134,10 @@ pub async fn check_for_updates_smart(
         *g = None;
     }
 
-    let updater = app.updater().map_err(|e| format!("Updater unavailable: {}", e))?;
-    let found = updater
-        .check()
-        .await
-        .map_err(|e| format!("Update check failed: {}", e))?;
-
-    let update = match found {
+    let update = match fetch_valid_update(&app).await? {
         Some(u) => u,
         None => return Ok(none(current.clone())),
     };
-
-    if !is_newer_version(&update.current_version, &update.version) {
-        return Ok(none(update.version.clone()));
-    }
-    if !is_trusted_download_url(update.download_url.as_str()) {
-        return Err("Update rejected: download URL is not an official release URL".to_string());
-    }
 
     let result = UpdateCheckResult {
         current_version: current,
@@ -133,6 +160,11 @@ pub async fn check_for_updates_smart(
 }
 
 /// Downloads, **verifies the signature**, then runs the installer (the app exits).
+///
+/// If the in-memory pending update is gone (the WebView was reloaded, the app was
+/// restarted, or a previous attempt consumed it) the feed is checked again instead of
+/// failing with "No update has been checked yet": the user pressed "Download and
+/// install" and that is the intent that matters. Every safety check runs either way.
 #[tauri::command]
 pub async fn download_and_install_update(
     app: AppHandle,
@@ -141,8 +173,14 @@ pub async fn download_and_install_update(
     let update = {
         let mut g = pending.0.lock().unwrap_or_else(|e| e.into_inner());
         g.take()
-    }
-    .ok_or_else(|| "No update has been checked yet".to_string())?;
+    };
+    let update = match update {
+        Some(u) => u,
+        None => {
+            let fetched = fetch_valid_update(&app).await?;
+            fetched.ok_or_else(|| "No newer version is available".to_string())?
+        }
+    };
 
     let mut downloaded: u64 = 0;
     let app_for_progress = app.clone();
@@ -207,5 +245,17 @@ mod tests {
         assert!(!is_trusted_download_url("https://evil.example/Kourosh242/ZeroClip/releases/x.exe"));
         assert!(!is_trusted_download_url("https://github.com@evil.example/Kourosh242/ZeroClip/releases/x.exe"));
         assert!(!is_trusted_download_url("https://github.com/Someone/Else/releases/download/v1/x.exe"));
+    }
+
+    #[test]
+    fn trusted_update_urls_ignore_user_and_repo_case() {
+        assert!(is_trusted_download_url("https://github.com/Kourosh242/ZeroClip/releases/download/v1/a.exe"));
+        assert!(is_trusted_download_url("https://github.com/kourosh242/zeroclip/releases/download/v1/a.exe"));
+        assert!(is_trusted_download_url("https://github.com/KOUROSH242/ZEROCLIP/releases/"));
+        // Anything else is refused.
+        assert!(!is_trusted_download_url("https://github.com/Kourosh242/ZeroClip.evil/releases/"));
+        assert!(!is_trusted_download_url("https://github.com/evil/ZeroClip/releases/"));
+        assert!(!is_trusted_download_url("http://github.com/Kourosh242/ZeroClip/releases/"));
+        assert!(!is_trusted_download_url("https://github.com/Kourosh242/ZeroClip-mirror/releases/"));
     }
 }

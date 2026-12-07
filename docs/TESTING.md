@@ -1,4 +1,4 @@
-# ZeroClip v1.4.0 — Manual Windows test checklist
+# ZeroClip v1.5.0 — Manual Windows test checklist
 
 **Who this is for:** the maintainer, on a real Windows 10/11 machine.
 **Why:** CI on GitHub only proves that the code *compiles*, that the unit tests pass and
@@ -8,9 +8,9 @@ is manual. Do not mark the release "tested" until you have walked through it.
 
 Record the result of each item as `PASS` / `FAIL` / `N/A` and keep this file updated.
 
-- Build under test: `ZeroClip_1.4.0_x64-setup.exe` (and `_x86` if you have a 32-bit VM).
+- Build under test: `ZeroClip_1.5.0_x64-setup.exe` (and `_x86` if you have a 32-bit VM).
 - Suggested hardware: one normal machine **and**, if possible, a copy of the real
-  v1.3.0 profile (see §8) before installing 1.4.0 over it.
+  v1.4.0 profile (see §8) before installing 1.5.0 over it.
 
 ---
 
@@ -18,7 +18,7 @@ Record the result of each item as `PASS` / `FAIL` / `N/A` and keep this file upd
 
 | # | Steps | Expected |
 | :-- | :-- | :-- |
-| 1.1 | Install 1.4.0, start it, press `Alt+V`, copy something, close with `✕`. | Window shows, item appears. |
+| 1.1 | Install 1.5.0, start it, press `Alt+V`, copy something, close with `✕`. | Window shows, item appears. |
 | 1.2 | Quit from the tray ("Quit ZeroClip"), start again, press `Alt+V`. | History is still there (same master key). |
 | 1.3 | Repeat quit/start 5×. | Never a blank/white window. |
 | 1.4 | Show → `Esc` → show → `Esc` … 20×. | Window renders every time; no webview "white flash" and no dead window. |
@@ -123,12 +123,12 @@ layout active in Windows.
 
 | # | Steps | Expected |
 | :-- | :-- | :-- |
-| 9.1 | Install real **v1.3.0** → Settings → Check for updates. | v1.4.0 is offered (the 1.3.0 updater is the old one; the download is unsigned there — note the behaviour). |
-| 9.2 | Finish the install; Settings shows the version from `package.json`/`tauri.conf.json`. | `v1.4.0`, architecture label correct (x64/x86). |
-| 9.3 | From v1.4.0, check for updates. | "You are running the latest version". |
-| 9.4 | **Later signed update:** publish e.g. v1.4.1 (signed) and update from 1.4.0. | Download progress bar, installer runs, app restarts with the new version. |
-| 9.5 | **Tampered installer:** host a modified installer and point `latest.json` at it (or edit the signature). | The updater **refuses** to install; error is shown; app keeps running the old version. |
-| 9.6 | Update while the window is hidden (in tray). | Update still installs (passive mode, no prompt about deleting history). |
+| 12.1 | Install real **v1.3.0** → Settings → Check for updates. | v1.4.0 is offered (the 1.3.0 updater is the old one; the download is unsigned there — note the behaviour). |
+| 12.2 | Finish the install; Settings shows the version from `package.json`/`tauri.conf.json`. | `v1.4.0`, architecture label correct (x64/x86). |
+| 12.3 | From v1.4.0, check for updates. | "You are running the latest version". |
+| 12.4 | **Later signed update:** publish e.g. v1.4.1 (signed) and update from 1.4.0. | Download progress bar, installer runs, app restarts with the new version. |
+| 12.5 | **Tampered installer:** host a modified installer and point `latest.json` at it (or edit the signature). | The updater **refuses** to install; error is shown; app keeps running the old version. |
+| 12.6 | Update while the window is hidden (in tray). | Update still installs (passive mode, no prompt about deleting history). |
 
 ## 10. Memory (copy real numbers into README)
 
@@ -166,3 +166,37 @@ Put the measured values into `README.md` (fa) and `README.en.md` (en). Do not gu
 
 When everything is checked, fill in the memory table, add the demo GIF
 (`docs/demo.gif`), and update `CHANGELOG.md` if any behaviour had to be adjusted.
+
+## 12. v1.5.0 fixes (new)
+
+| # | Steps | Expected |
+| :-- | :-- | :-- |
+| 12.1 | Open the search box on the history page (FA and EN UI). | No `(Alt+V)` text in the placeholder. |
+| 12.2 | Installer: on the folder page **type** `D:\Apps\ZeroClip` (any existing drive/folder you can write to) and continue. | Setup installs there; the folder exists and contains `ZeroClip.exe` + `uninstall.exe`. |
+| 12.3 | Installer: type `C:\Program Files\ZeroClip` and press Next. | **Next stays disabled** / setup refuses; it does not install into Program Files. |
+| 12.4 | Reinstall 1.5.0 over 12.2's install (run the setup again, keep the folder page untouched). | The remembered folder is pre-filled and setup installs into the same folder. |
+| 12.5 | Copy text in Notepad, `Alt+V`, click an item that does **not** need a transform. | The text is pasted into Notepad (focus goes back to Notepad, not to another window). |
+| 12.6 | Same, but with the Telegram/Word window behind another window (focus the other window first, then `Alt+V` and pick). | The paste lands in the window that was active when you pressed the hotkey. |
+| 12.7 | Create two items with the same text, use a Quick Action (e.g. uppercase) on one of them so the result equals the other. | Toast says an identical item already existed; the card does **not** show the old pre-transform text. |
+| 12.8 | Delete single items repeatedly (10–20 cards, some with images), then check the size of `%APPDATA%\com.kourosh242.zeroclip\*.db`. | The file does not keep growing after each delete; it is reclaimed once free pages dominate. |
+| 12.9 | Open Settings → check "Download and install" after a restart when the update banner was shown earlier. | The update is downloaded and installed (no "No update has been checked yet"). |
+
+## 13. Second-pass fixes (v1.5.0)
+
+| # | Steps | Expected |
+| :-- | :-- | :-- |
+| 13.1 | Uninstall from Apps & features, leave the `Delete app data` checkbox **unticked**. | Exactly one confirmation page; **no** second "delete history?" prompt; history survives. |
+| 13.2 | Same with the checkbox **ticked**. | History + settings are gone; no extra prompt. |
+| 13.3 | Silent uninstall: `uninstall.exe /S`. | Returns quickly; never waits for a message box. |
+| 13.4 | Manual upgrade: install 1.5.0 over 1.4.0, choose **"Uninstall before installing"**. | No "delete history?" prompt in the middle; history survives after the upgrade. |
+| 13.5 | Copy `2026`, `1404`, `125000` and `500000`, wait 90 s. | All four still exist (not auto-burned). `482915` alone is still deleted as an OTP. |
+| 13.6 | Copy `Your verification code: 8351` and `کد یکبار مصرف: ۴۲۸۱`. | Both are treated as OTP and burned after 60 s. |
+| 13.7 | Copy a plain English e-mail containing "wallet"/"return". | Category is **Text**, not Code. |
+| 13.8 | Copy `سلام [۱] دنیا`, run Persian→English layout fix. | Brackets and parentheses stay `[ ] ( )`; only letters change. |
+| 13.9 | Copy a transparent PNG (logo) from a browser. | Card thumbnail has a white background, not black. |
+| 13.10 | Set Max History to 5000, create >200 items. | Scrolling reaches items past #200; search also finds them. |
+| 13.11 | Change language to Persian, restart. | Tray menu is Persian. |
+| 13.12 | Force a failed update download (Disconnect network right after clicking). | Error is shown; clicking "download and install" again works without pressing "check" first. |
+| 13.13 | Deny autostart (e.g. group policy off) and toggle "start with Windows", Save. | Settings do **not** close; an error is shown. |
+| 13.14 | Rename/corrupt one field in the settings JSON (advanced), restart. | Other settings are kept (defaults only for the broken field). |
+| 13.15 | Start a password manager **as Administrator**, copy a secret from it. | The app is still recognised in the excluded list (nothing captured). |

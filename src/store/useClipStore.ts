@@ -117,10 +117,15 @@ export const useClipStore = create<ClipState>((set, get) => ({
   fetchItems: async () => {
     if (!get().windowVisible) return;
     const my = ++fetchSeq;
-    const { searchQuery, activeFilter } = get();
+    const { searchQuery, activeFilter, settings } = get();
+    // The list page must be able to show everything the user allowed to keep:
+    // `max_history` goes up to 5000 while this used to be a hard 200, so items
+    // past the 200th could only be reached by searching - and that result was
+    // capped too. A search still returns at most `max_history` rows.
+    const limit = Math.max(200, Math.min(settings.max_history ?? 500, 5000));
     try {
       const items = await invoke<ClipboardItem[]>("get_items", {
-        limit: 200,
+        limit,
         query: searchQuery.trim() || null,
         filter: activeFilter === "all" ? null : activeFilter,
       });
@@ -187,10 +192,11 @@ export const useClipStore = create<ClipState>((set, get) => ({
   },
 
   panicWipe: async () => {
-    try {
-      await invoke("panic_wipe");
-      set({ items: [], selectedId: null });
-    } catch {}
+    // A security action must never report success when it failed. The error is
+    // re-thrown so the caller can show it; the success toast is only shown after
+    // the backend confirmed the wipe.
+    await invoke("panic_wipe");
+    set({ items: [], selectedId: null });
   },
 
   pasteItem: async (id, autoPaste = true, variant) => {
@@ -220,14 +226,20 @@ export const useClipStore = create<ClipState>((set, get) => ({
   },
 
   transformItemInPlace: async (id, action) => {
-    const updated = await invoke<ClipboardItem>("transform_clipboard_item", {
-      id,
-      action,
-    });
-    set((state) => ({
-      items: state.items.map((it) => (it.id === id ? updated : it)),
-    }));
-    get().showToast(i18n.t("toast.transformed"));
+    // The command returns `{ item, duplicate }`: `duplicate` is true when an
+    // identical item already existed, so the history row was left untouched and
+    // only the clipboard changed.
+    const res = await invoke<{ item: ClipboardItem; duplicate: boolean }>(
+      "transform_clipboard_item",
+      { id, action }
+    );
+    // The item can change category (a bank card becomes plain text) or vanish
+    // from the active filter (e.g. the "Bank cards" tab), so re-read the list
+    // instead of patching a single card.
+    await get().fetchItems();
+    get().showToast(
+      i18n.t(res.duplicate ? "toast.transformedDuplicate" : "toast.transformed")
+    );
   },
 
   hideWindow: async () => {

@@ -1,7 +1,7 @@
 {
   "name": "zeroclip",
   "private": true,
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "Ultra-fast, zero-bloat, AES-256 encrypted Clipboard Manager for Windows 10/11 built with Rust & Tauri v2.",
   "type": "module",
   "scripts": {

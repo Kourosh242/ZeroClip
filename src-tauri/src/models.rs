@@ -68,7 +68,13 @@ pub struct ClipboardItem {
     pub updated_at: i64,
 }
 
+/// Settings are stored as JSON in SQLite and read with `serde_json::from_str(..)
+/// .unwrap_or_default()`. Without `#[serde(default)]` a single missing field (any
+/// field added in a later version, or a partially written row) makes the whole
+/// parse fail and silently resets *every* setting: language, shortcut, excluded
+/// apps, history limits. With it, unknown/missing fields fall back one by one.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppSettings {
     pub language: String,
     pub theme: String,

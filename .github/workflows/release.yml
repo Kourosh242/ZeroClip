@@ -67,6 +67,31 @@ jobs:
         run: npm ci
 
       # `tauri build` runs `npm run build` itself (beforeBuildCommand).
+
+      # Release notes are written as a normal document in the repository and read
+      # here, so they are reviewed in the PR like everything else.
+      - name: Read release notes
+        id: notes
+        shell: bash
+        run: |
+          VERSION=$(node -p 'require("./package.json").version')
+          FILE="docs/RELEASE_NOTES_${VERSION}.md"
+          if [ -f "$FILE" ]; then
+            {
+              echo "body<<ZEROCLIP_EOF"
+              cat "$FILE"
+              echo "ZEROCLIP_EOF"
+            } >> "$GITHUB_OUTPUT"
+            echo "Using $FILE"
+          else
+            {
+              echo "body<<ZEROCLIP_EOF"
+              echo "See CHANGELOG.md for the full list."
+              echo "ZEROCLIP_EOF"
+            } >> "$GITHUB_OUTPUT"
+            echo "::warning::$FILE not found, falling back to the changelog link"
+          fi
+
       - name: Build, sign & publish (${{ matrix.arch }})
         uses: tauri-apps/tauri-action@v0
         env:
@@ -76,12 +101,7 @@ jobs:
         with:
           tagName: v__VERSION__
           releaseName: ZeroClip v__VERSION__
-          releaseBody: |
-            See CHANGELOG.md for the full list.
-
-            Runtime behaviour (clipboard, hotkey, installer, updater) is NOT covered by
-            CI. Please run the manual checklist in docs/TESTING.md before relying on
-            this build.
+          releaseBody: ${{ steps.notes.outputs.body }}
           releaseDraft: false
           prerelease: false
           includeUpdaterJson: true

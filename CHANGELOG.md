@@ -1,5 +1,108 @@
 # Changelog
 
+## [1.5.0] - 2026-12-06
+
+> CI builds the app on Windows and runs the 34 unit tests. Anything that needs a real
+> desktop - the tray, the installer pages, pasting into other apps - is covered by the
+> checklist in [`docs/TESTING.md`](./docs/TESTING.md).
+
+### Fixed
+- **Clipboard hint no longer lies about the hotkey:** the history search box said
+  `جستجو... (Alt+V)` / `Search... (Alt+V)`. The shortcut is configurable, so the
+  hint was wrong for anyone who changed it. The hotkey text was removed from both
+  placeholders (Persian and English).
+- **Installer: choosing a folder is now explained and safe.** Setup uses NSIS's own
+  directory page; its Browse dialog is the legacy `SHBrowseForFolder` tree (no
+  address bar, no drive list), which on Windows 11 looks broken. The page now says
+  that a path can be typed directly, including another drive, and that a per-user
+  install cannot write to `C:\Program Files`. Paths that setup cannot write are
+  rejected by NSIS before the install starts instead of being silently ignored.
+- **Quick Actions could show stale text after copying.** When the transformed text
+  already existed in the history, the row was correctly left alone, but the UI kept
+  the *old* card content next to a "copied" toast. The command now reports whether
+  the text was a duplicate, the store refreshes the list after the transform (the
+  category can change, e.g. a bank card becomes plain text), and the specific
+  "an identical item already exists" toast is shown.
+- **Paste could land in the wrong window (or nowhere).** `paste_item_by_id` hid the
+  window and sent `Ctrl+V` after a fixed 80 ms delay, without checking where focus
+  went. The window that was in front when ZeroClip was opened is now remembered, and
+  focus is handed back to it *before* ZeroClip hides (the only order Windows allows
+  `SetForegroundWindow` from the active app), then `Ctrl+V` is sent once that window
+  really owns the foreground (bounded 300 ms wait, off the UI thread).
+- **The database file grew and never shrank.** SQLite does not return pages freed by
+  `DELETE` to the filesystem; measured on a WAL database, deleting the only row took
+  the file from `218368` to `424368` bytes. `delete_item` now runs `VACUUM` only when
+  free pages dominate the file (>256 free pages and >25% of all pages), so routine
+  single deletions stay cheap while a churning history no longer leaks disk space.
+  `clear_all` already vacuumed.
+- **Updater: "Download and install" failed after a restart or a WebView reload.**
+  The pending update was held in memory only, so the command returned
+  *"No update has been checked yet"*. It now re-checks the feed (with the same
+  strictly-newer and official-URL validation) when no pending update is in memory.
+
+- **Uninstaller no longer asks twice and can no longer hang.** The Tauri template
+  already draws a `Delete app data` checkbox on the uninstall confirmation page and
+  removes `%APPDATA%\<id>` and `%LOCALAPPDATA%\<id>` when it is ticked. The extra
+  `MessageBox` it drew had no `/SD` and no silent-mode check, so a silent or passive
+  uninstall could block forever; it also appeared during a *manual* upgrade,
+  because the reinstall page runs `uninstall.exe` without `/UPDATE` (reinstall.nsh
+  appends it only when `$UpdateMode = 1`). The hook now does nothing.
+- **The "delete the master key" line could never work.** `keyring` stores a **generic
+  Credential Manager entry**, not a registry value; for
+  `Entry::new("com.kourosh242.zeroclip", "master_key")` the target name is
+  `master_key.com.kourosh242.zeroclip` (keyring-rs `src/windows.rs`). The
+  `DeleteRegValue …\Credentials\…` line removed nothing. It is gone, and the comment
+  now explains where the entry really lives. (A stale key is harmless: the database it
+  protected is gone.)
+- **Settings could reset themselves.** `AppSettings` is read with
+  `from_str(..).unwrap_or_default()`, so a single missing field reset *every* setting
+  (language, shortcut, excluded apps). It now has `#[serde(default)]`, so fields fall
+  back one by one.
+- **Years and amounts were burned as OTPs.** Any 4–8 digit text became `sensitive_otp`
+  and was deleted after 60 s: `2026`, `1404`, `125000`. Now a bare 6–8 digit number (not
+  a 1900–2100 year, not a rounded amount) is still an OTP; 4–5 digit numbers only count
+  next to OTP wording, and numbers inside prose are never burned.
+- **Panic wipe reported success on failure.** `panicWipe` swallowed the error with
+  `catch {}` and the UI always showed "all history wiped". The error is now shown and
+  the success toast only appears after the backend confirmed the wipe.
+- **Excluded apps were silently ignored for elevated processes.** The owner name was read
+  with `OpenProcess(PROCESS_VM_READ)`, which is refused for elevated/protected processes
+  (e.g. a password manager started as Administrator), so the app disappeared from the
+  exclusion match. It now uses `PROCESS_QUERY_LIMITED_INFORMATION` +
+  `QueryFullProcessImageNameW`.
+- **A crash during the v1.3 migration could lose data.** `user_version` was written
+  *after* `COMMIT` and neither result was checked; quitting in between deleted image
+  rows and double-encrypted metadata on the next start. The marker is now written
+  inside the same transaction and a failure rolls back.
+- **A failed download left the update button permanently broken.** The pending update
+  was consumed by the failed attempt; the dialog now re-checks the feed right after a
+  failure so the next click works.
+- **Persian ↔ English layout fix corrupted ASCII punctuation.** `[` was rewritten to `P`
+  and `]` to `O`, so `سلام [۱] دنیا` became `sghl P۱O nkdh`. Punctuation that exists on
+  both layouts is now passed through untouched.
+- **Prose was classified as code.** A single substring hit (`let `, `class `, `return `)
+  was enough, so "wallet", "classic" and ordinary e-mails became `code`. Markers must now
+  sit on a token boundary and at least two distinct markers must be present.
+- **The tray menu stayed English on a Persian install.** It now follows
+  `settings.language`.
+- **Update URLs were compared case-sensitively.** A `Kourosh242` vs `kourosh242`
+  difference would reject every genuine update. The owner and repository are compared
+  case-insensitively (the host and path are still exact).
+- **Items past the 200th were unreachable.** The list had a hard `limit: 200` while
+  `max_history` allows 5000; the page size now follows `max_history`.
+- **Transparent images showed as black squares in the list.** The JPEG thumbnail dropped
+  the alpha channel with `to_rgb8()`; the thumbnail is now composited onto white first.
+- **The search held the SQLite lock while decrypting the whole history.** Rows are read
+  in one short pass and decrypted without the lock, and image rows are skipped before
+  decryption when a text query is present.
+- **Large clipboard images were copied up to four times.** An oversized image now stops
+  the retry loop instead of being re-read; normal retries are down from 3 to 1.
+
+### Changed
+- **Dead autostart argument removed:** the app was registered at login with
+  `--minimized`, but nothing ever read that flag (the main window is created with
+  `visible: false`, so starting with Windows already means "stay in the tray").
+
 ## [1.4.0] - 2026-12-06
 
 > **Verification status.** Everything below was written before the code was ever

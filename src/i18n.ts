@@ -5,7 +5,7 @@ const resources = {
   fa: {
     translation: {
       appName: "ZeroClip",
-      searchPlaceholder: "جستجو در تاریخچه کلیپ‌بورد... (Alt+V)",
+      searchPlaceholder: "جستجو در تاریخچه کلیپ‌بورد...",
       ghostMode: "حالت روح",
       ghostActive: "حالت روح فعال است (ضبط متوقف شد)",
       settings: "تنظیمات",
@@ -96,7 +96,7 @@ const resources = {
   en: {
     translation: {
       appName: "ZeroClip",
-      searchPlaceholder: "Search clipboard history... (Alt+V)",
+      searchPlaceholder: "Search clipboard history...",
       ghostMode: "Ghost Mode",
       ghostActive: "Ghost Mode Active (Recording Paused)",
       settings: "Settings",

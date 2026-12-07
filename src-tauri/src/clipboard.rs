@@ -34,6 +34,8 @@ pub fn start_clipboard_listener(
 enum Captured {
     Stored,
     Nothing,
+    /// The clipboard holds data that is too large to process: do not re-read it.
+    TooLarge,
 }
 
 #[cfg(windows)]
@@ -100,13 +102,21 @@ fn run(app: AppHandle, db: Arc<Database>, incognito: Arc<AtomicBool>, skip_seq: 
                     let _ = app.emit("clipboard-updated", ());
                 }
             }
+            Captured::TooLarge => {
+                // The data is there, it is simply too big to process. Re-reading it
+                // (up to three more times, which is what a generic retry would do)
+                // would copy the same tens of megabytes again for nothing.
+                retries = 1;
+            }
             Captured::Nothing => {
-                // The source app may still be filling the clipboard: retry a few times.
+                // The source app may still be filling the clipboard: retry once.
+                // Every retry copies the clipboard again, and a 96 MB bitmap is the
+                // worst case on a low-RAM machine, so this is kept small.
                 if seq != retry_seq {
                     retry_seq = seq;
                     retries = 0;
                 }
-                if retries < 3 {
+                if retries < 1 {
                     retries += 1;
                     last_seq = seq.wrapping_sub(1);
                 }
@@ -159,7 +169,7 @@ fn capture(
         let (w, h) = (img.width as u32, img.height as u32);
         let mut raw = img.bytes.into_owned();
         if raw.len() > images::MAX_RAW_BYTES {
-            return Captured::Nothing;
+            return Captured::TooLarge;
         }
         images::fix_zero_alpha(&mut raw);
         let hash = db.image_hash(w, h, &raw);
