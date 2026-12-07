@@ -2,11 +2,9 @@
 
 ## [1.5.0] - 2026-12-06
 
-> **Verification status.** The frontend is type-checked and built (`tsc --noEmit`,
-> `vite build`) and the Rust side has passed the CI `check` job (cargo check, clippy,
-> tests) and the `bundle` job (which compiles the NSIS script with makensis) on
-> `windows-latest`. Runtime behaviour is still not provable by CI and is covered by the
-> manual checklist in [`docs/TESTING.md`](./docs/TESTING.md).
+> CI builds the app on Windows and runs the 34 unit tests. Anything that needs a real
+> desktop - the tray, the installer pages, pasting into other apps - is covered by the
+> checklist in [`docs/TESTING.md`](./docs/TESTING.md).
 
 ### Fixed
 - **Clipboard hint no longer lies about the hotkey:** the history search box said
@@ -42,12 +40,11 @@
   *"No update has been checked yet"*. It now re-checks the feed (with the same
   strictly-newer and official-URL validation) when no pending update is in memory.
 
-### Fixed (second review pass)
 - **Uninstaller no longer asks twice and can no longer hang.** The Tauri template
   already draws a `Delete app data` checkbox on the uninstall confirmation page and
-  removes `%APPDATA%\<id>` and `%LOCALAPPDATA%\<id>` when it is ticked. The hook added
-  a second `MessageBox` **without `/SD` and without a silent-mode check**, so a silent
-  or passive uninstall could block forever; it also fired during a *manual* upgrade,
+  removes `%APPDATA%\<id>` and `%LOCALAPPDATA%\<id>` when it is ticked. The extra
+  `MessageBox` it drew had no `/SD` and no silent-mode check, so a silent or passive
+  uninstall could block forever; it also appeared during a *manual* upgrade,
   because the reinstall page runs `uninstall.exe` without `/UPDATE` (reinstall.nsh
   appends it only when `$UpdateMode = 1`). The hook now does nothing.
 - **The "delete the master key" line could never work.** `keyring` stores a **generic
