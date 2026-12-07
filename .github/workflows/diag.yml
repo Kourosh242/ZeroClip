@@ -11,24 +11,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: npm ci
-        run: npm ci
-      - name: build frontend
-        run: npm run build
+      - run: npm ci
+      - run: npm run build
       - name: cargo check
         shell: bash
-        run: |
-          cd src-tauri
-          cargo check --message-format=short 2>&1 | tee /tmp/out.txt || true
-          python -c "
-import json,os,urllib.request
-body=open('/tmp/out.txt',encoding='utf-8',errors='replace').read()[-55000:]
-data=json.dumps({'body':'DIAG\n```\n'+body+'\n```'}).encode()
-req=urllib.request.Request(os.environ['GH_URL'],data=data,method='POST',headers={'Authorization':'Bearer '+os.environ['GH_TOKEN'],'Content-Type':'application/json'})
-try:
-    urllib.request.urlopen(req); print('comment ok')
-except Exception as e: print('comment fail',e)
-"
-        env:
-          GH_URL: ${{ github.api_url }}/repos/${{ github.repository }}/commits/${{ github.sha }}/comments
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: cd src-tauri && cargo check --message-format=short > "$RUNNER_TEMP/out.txt" 2>&1; exit 0
+      - name: post log
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            let t = '';
+            try { t = fs.readFileSync('D:/a/_temp/out.txt','utf8'); } catch (e) {}
+            if (!t) { try { t = fs.readFileSync('/tmp/out.txt','utf8'); } catch (e) { t = 'NO FILE: '+e.message; } }
+            const body = ('DIAG\n```\n' + t.slice(-50000) + '\n```');
+            await github.rest.repos.createCommitComment({
+              owner: context.repo.owner, repo: context.repo.repo,
+              commit_sha: context.sha, body
+            });
