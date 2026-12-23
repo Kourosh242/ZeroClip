@@ -1,0 +1,21 @@
+# Keep actions, npm and crates current. Workflow actions are pinned by
+# full commit SHA in the YAML; Dependabot proposes the replacement SHA with
+# the new version in a comment, so a bump is reviewed like any other change.
+# dtolnay/rust-toolchain intentionally stays on @stable (see the workflows).
+#
+# When Dependabot bumps `tauri`, bump the pinned `webview2-com` and `windows`
+# crates in src-tauri/Cargo.toml to match (see the comment there).
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+  - package-ecosystem: "cargo"
+    directory: "/src-tauri"
+    schedule:
+      interval: "weekly"
