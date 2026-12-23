@@ -240,14 +240,37 @@ jobs:
                   problems.append(f"{name}: missing signature")
               else:
                   try:
-                      # tauri-action embeds the whole .sig file text: an
-                      # "untrusted comment:" line, then the signature line,
-                      # then a trusted comment. The signature follows the comment.
-                      sig_lines = [line.strip() for line in sig.splitlines() if line.strip()]
-                      sig_b64 = sig_lines[1] if sig_lines and sig_lines[0].startswith("untrusted comment") else sig_lines[0]
-                      # minisign signature blob: "Ed25519" || key_id (8 bytes) || signature (64 bytes)
-                      sig_blob = base64.b64decode(sig_b64)
-                      if sig_blob[7:15] != expected_key_id:
+                      # The feed signature wraps the whole .sig file: an
+                      # "untrusted comment:" line, the signature line, then a
+                      # trusted comment - base64-encoded as one blob (the form
+                      # the Tauri updater parses). Accept that form, the raw
+                      # .sig text, and a bare signature line alike; whichever
+                      # decodes to a minisign blob ("Ed25519" || key_id ||
+                      # signature) wins.
+                      sig_candidates = []
+                      raw_lines = [line.strip() for line in sig.splitlines() if line.strip()]
+                      if raw_lines and raw_lines[0].startswith("untrusted comment") and len(raw_lines) > 1:
+                          sig_candidates.append(raw_lines[1])
+                      sig_candidates.append(sig.strip())
+                      try:
+                          decoded_text = base64.b64decode(sig.strip()).decode("utf-8", "ignore")
+                      except Exception:
+                          decoded_text = ""
+                      decoded_lines = [line.strip() for line in decoded_text.splitlines() if line.strip()]
+                      if decoded_lines and decoded_lines[0].startswith("untrusted comment") and len(decoded_lines) > 1:
+                          sig_candidates.append(decoded_lines[1])
+                      sig_blob = None
+                      for cand in sig_candidates:
+                          try:
+                              blob = base64.b64decode(cand)
+                          except Exception:
+                              continue
+                          if blob[:7] == b"Ed25519":
+                              sig_blob = blob
+                              break
+                      if sig_blob is None:
+                          problems.append(f"{name}: signature does not decode to a minisign signature")
+                      elif sig_blob[7:15] != expected_key_id:
                           problems.append(f"{name}: signature key_id {sig_blob[7:15].hex()} != pubkey key_id {expected_key_id.hex()}")
                   except Exception as exc:
                       problems.append(f"{name}: signature does not decode: {exc}")
