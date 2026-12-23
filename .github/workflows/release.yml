@@ -245,7 +245,7 @@ jobs:
                       # trusted comment - base64-encoded as one blob (the form
                       # the Tauri updater parses). Accept that form, the raw
                       # .sig text, and a bare signature line alike; whichever
-                      # decodes to a minisign blob ("Ed25519" || key_id ||
+                      # decodes to a minisign blob ("Ed" || key_id ||
                       # signature) wins.
                       sig_candidates = []
                       raw_lines = [line.strip() for line in sig.splitlines() if line.strip()]
@@ -265,13 +265,13 @@ jobs:
                               blob = base64.b64decode(cand)
                           except Exception:
                               continue
-                          if blob[:7] == b"Ed25519":
+                          if blob[:2] == b"Ed":
                               sig_blob = blob
                               break
                       if sig_blob is None:
                           problems.append(f"{name}: signature does not decode to a minisign signature")
-                      elif sig_blob[7:15] != expected_key_id:
-                          problems.append(f"{name}: signature key_id {sig_blob[7:15].hex()} != pubkey key_id {expected_key_id.hex()}")
+                      elif sig_blob[2:10] != expected_key_id:
+                          problems.append(f"{name}: signature key_id {sig_blob[2:10].hex()} != pubkey key_id {expected_key_id.hex()}")
                   except Exception as exc:
                       problems.append(f"{name}: signature does not decode: {exc}")
               if not url:
