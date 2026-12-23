@@ -34,7 +34,7 @@ arboard = "3.4"
 rusqlite = { version = "0.32", features = ["bundled"] }
 aes-gcm = "0.10"
 rand = "0.8"
-sha2 = "0.10"
+sha2 = "0.11"
 base64 = "0.22"
 zeroize = { version = "1.8", features = ["derive"] }
 keyring = { version = "3", features = ["windows-native"] }
