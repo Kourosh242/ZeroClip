@@ -172,8 +172,13 @@ jobs:
             echo "::warning::$FILE not found, falling back to the changelog link"
           fi
 
+      # NOTE: pinned to v0.6.2 on purpose. tauri-action v1.0.1 builds the
+      # latest.json URLs as api.github.com asset endpoints instead of the
+      # public browser_download_url that v0 (and every ZeroClip release up to
+      # 1.5.0) shipped. Do not bump past v0 without re-checking the URLs in
+      # the generated feed - verify-update-feed below asserts them.
       - name: Build, sign & publish (${{ matrix.arch }})
-        uses: tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # v1.0.1
+        uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -184,7 +189,7 @@ jobs:
           releaseBody: ${{ steps.notes.outputs.body }}
           releaseDraft: false
           prerelease: false
-          uploadUpdaterJson: true
+          includeUpdaterJson: true
           updaterJsonPreferNsis: true
           args: --target ${{ matrix.target }}
 
@@ -233,9 +238,14 @@ jobs:
               if not sig:
                   problems.append(f"{name}: missing signature")
               else:
-                  # minisign signature blob: "Ed25519" || key_id (8 bytes) || signature (64 bytes)
                   try:
-                      sig_blob = base64.b64decode(sig)
+                      # tauri-action embeds the whole .sig file text: an
+                      # "untrusted comment:" line, then the signature line,
+                      # then a trusted comment. The signature follows the comment.
+                      sig_lines = [line.strip() for line in sig.splitlines() if line.strip()]
+                      sig_b64 = sig_lines[1] if sig_lines and sig_lines[0].startswith("untrusted comment") else sig_lines[0]
+                      # minisign signature blob: "Ed25519" || key_id (8 bytes) || signature (64 bytes)
+                      sig_blob = base64.b64decode(sig_b64)
                       if sig_blob[7:15] != expected_key_id:
                           problems.append(f"{name}: signature key_id {sig_blob[7:15].hex()} != pubkey key_id {expected_key_id.hex()}")
                   except Exception as exc:

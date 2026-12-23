@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.6.1] - 2026-12-23
+
+> Same app fixes as 1.6.0; this re-release only corrects the update feed.
+> Upgrading from 1.5.0 goes straight to 1.6.1.
+
+### Fixed
+- **The 1.6.0 updater feed pointed at the GitHub API.**
+  `tauri-action` v1 builds the `latest.json` download URLs as
+  `api.github.com/.../releases/assets/...` endpoints instead of the public
+  `releases/download/v<version>/...` URLs every earlier ZeroClip release
+  shipped. The release workflow now pins `tauri-action` v0.6.2, and
+  `verify-update-feed` asserts the URL format, the feed version, and that
+  each signature's key id matches the pubkey in `tauri.conf.json` before a
+  release is considered done.
+
 ## [1.6.0] - 2026-12-23
 
 > 47 unit tests. Anything that needs a real desktop (tray, focus, pasting, Windows
