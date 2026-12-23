@@ -84,6 +84,19 @@ pub fn lookup_iranian_bank(bin: &str) -> (&'static str, &'static str, &'static s
 pub fn detect_bank_card(text: &str) -> Option<BankInfo> {
     let normalized = normalize_persian_digits(text.trim());
 
+    // Only a text that *is* a card / Sheba number counts. A number inside a
+    // message must never replace the message when it is pasted.
+    let is_separator = |c: char| {
+        c.is_whitespace()
+            || matches!(c, '-' | '\u{2013}' | '\u{200C}' | '\u{200E}' | '\u{200F}')
+            || ('\u{202A}'..='\u{202E}').contains(&c)
+            || ('\u{2066}'..='\u{2069}').contains(&c)
+    };
+    let normalized: String = normalized
+        .chars()
+        .map(|c| if is_separator(c) { ' ' } else { c })
+        .collect();
+
     // Check Sheba (IR + 24 digits)
     let compact: String = normalized
         .chars()
@@ -105,6 +118,9 @@ pub fn detect_bank_card(text: &str) -> Option<BankInfo> {
     }
 
     // Check 16-digit card
+    if !normalized.chars().all(|c| c.is_ascii_digit() || c == ' ') {
+        return None;
+    }
     let digits_only: String = normalized.chars().filter(|c| c.is_ascii_digit()).collect();
     if digits_only.len() == 16 && luhn_check(&digits_only) {
         let bin = if digits_only.starts_with("62198619") {
@@ -181,35 +197,120 @@ fn contains_at_token_start(haystack: &str, needle: &str) -> bool {
     false
 }
 
-/// Every maximal run of ASCII digits in `text`.
-fn digit_runs(text: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut start: Option<usize> = None;
-    for (i, c) in text.char_indices() {
-        if c.is_ascii_digit() {
-            if start.is_none() {
-                start = Some(i);
+/// Longer texts are documents, not one-time-code messages.
+const OTP_MAX_CHARS: usize = 300;
+/// How far (in characters) the number may be from the word that names it.
+const OTP_NEAR: usize = 40;
+
+/// Character ranges of OTP wording, matched as whole words only: `pin` must not
+/// match `shopping`, and `کد` must not match `کدام`.
+fn otp_marker_spans(lower: &[char]) -> Vec<(usize, usize)> {
+    // "تایید", "یکبار" or "verify" alone are everyday words; real messages that
+    // use them also say "کد" / "رمز" / "code".
+    const MARKERS: [&str; 9] = [
+        "otp", "code", "passcode", "pin", "verification", "one-time", "رمز", "کد", "پین",
+    ];
+    // Numbers called a "code" that are not secrets.
+    const NOT_SECRET: [&str; 10] = [
+        "کد پستی", "کدپستی", "کد ملی", "کد پیگیری", "کد رهگیری", "postal code",
+        "zip code", "area code", "error code", "status code",
+    ];
+    let mut text = lower.to_vec();
+    for phrase in NOT_SECRET {
+        let p: Vec<char> = phrase.chars().collect();
+        let mut i = 0;
+        while i + p.len() <= text.len() {
+            if text[i..i + p.len()] == p[..] {
+                text[i..i + p.len()].fill('_');
             }
-        } else if let Some(s) = start.take() {
-            out.push(&text[s..i]);
+            i += 1;
         }
     }
-    if let Some(s) = start {
-        out.push(&text[s..]);
+    let mut spans = Vec::new();
+    for marker in MARKERS {
+        let m: Vec<char> = marker.chars().collect();
+        for start in 0..text.len().saturating_sub(m.len() - 1) {
+            let end = start + m.len();
+            if text[start..end] != m[..] {
+                continue;
+            }
+            let free_before = start == 0 || !text[start - 1].is_alphabetic();
+            let free_after = end == text.len() || !text[end].is_alphabetic();
+            if free_before && free_after {
+                spans.push((start, end));
+            }
+        }
     }
-    out
+    spans
 }
 
-/// Words that make a 4-5 digit number an actual one-time code rather than a
-/// year, a price or an order number. English is matched case-insensitively
-/// (the caller lowercases), Persian/Arabic forms are matched as written.
-fn has_otp_context(text: &str) -> bool {
-    let lower = text.to_lowercase();
-    const MARKERS: [&str; 14] = [
-        "otp", "code", "رمز", "کد", "پین", "pin", "verification", "verify", "تایید",
-        "تأیید", "یکبار", "یک‌بار", "one-time", "one time",
+/// A real one-time code never is a year or (without OTP wording) a round amount.
+fn is_code_shaped(run: &str, near_marker: bool) -> bool {
+    if !(4..=8).contains(&run.len()) {
+        return false;
+    }
+    if run.len() == 4 && run.parse::<u32>().is_ok_and(|y| (1900..=2100).contains(&y)) {
+        return false;
+    }
+    let is_round = run.trim_end_matches('0').len() <= run.len().saturating_sub(3);
+    near_marker || !is_round
+}
+
+/// A bare 6-8 digit number, or a 4-8 digit number right next to OTP wording in a
+/// short message.
+fn looks_like_otp(trimmed: &str, is_code: bool) -> bool {
+    let normalized = normalize_persian_digits(trimmed);
+    if !normalized.is_empty() && normalized.chars().all(|c| c.is_ascii_digit()) {
+        return normalized.len() >= 6 && is_code_shaped(&normalized, false);
+    }
+    if is_code || normalized.chars().count() > OTP_MAX_CHARS {
+        return false;
+    }
+    // Short vowels (کدِ) must not hide a word boundary.
+    let lower: Vec<char> = normalized
+        .to_lowercase()
+        .chars()
+        .filter(|c| !('\u{064B}'..='\u{0652}').contains(c))
+        .collect();
+    let markers = otp_marker_spans(&lower);
+    if markers.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    while i < lower.len() {
+        if !lower[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < lower.len() && lower[i].is_ascii_digit() {
+            i += 1;
+        }
+        let run: String = lower[start..i].iter().collect();
+        let near = markers
+            .iter()
+            .any(|&(a, b)| start.saturating_sub(b) <= OTP_NEAR && a.saturating_sub(i) <= OTP_NEAR);
+        if near && is_code_shaped(&run, true) {
+            return true;
+        }
+    }
+    false
+}
+
+/// At least two *different* code markers on token boundaries in a multi-line text.
+fn looks_like_code(trimmed: &str) -> bool {
+    let code_markers = [
+        "fn ", "pub fn ", "const ", "let ", "var ", "function ", "import ", "export ",
+        "class ", "struct ", "impl ", "SELECT ", "INSERT ", "UPDATE ", "DELETE ",
+        "<!DOCTYPE", "<html", "def ", "async def ", "return ", "=>", "package ",
+        "#include", "public static", "console.log", "printf(",
     ];
-    MARKERS.iter().any(|m| lower.contains(m))
+    trimmed.contains('\n')
+        && code_markers
+            .iter()
+            .filter(|m| contains_at_token_start(trimmed, m))
+            .count()
+            >= 2
 }
 
 pub fn classify_text(text: &str) -> (ContentCategory, Option<String>) {
@@ -249,79 +350,19 @@ pub fn classify_text(text: &str) -> (ContentCategory, Option<String>) {
         }
     }
 
-    // 5. Sensitive / OTP.
-    //
-    // A bare 4-8 digit number is not enough: years (`2026`), amounts (`125000`),
-    // order numbers and percentages were all classified as OTP and then deleted by
-    // the default 60 s auto-burn. A real one-time code is either
-    //
-    //  * a 6-8 digit run on its own (the usual OTP length), or
-    //  * any 4-6 digit run next to OTP wording (`code`, `otp`, `کد`, `رمز`, ...),
-    //    which is what a copied "Your verification code: 8351" looks like.
-    //
-    // A plain 1900-2100 year and numbers with thousand separators never count.
-    let normalized_digits = normalize_persian_digits(trimmed);
-    let otp_context = has_otp_context(trimmed);
-    for run in digit_runs(&normalized_digits) {
-        if !(4..=8).contains(&run.len()) {
-            continue;
-        }
-        let is_year = run.len() == 4
-            && run
-                .parse::<u32>()
-                .map(|y| (1900..=2100).contains(&y))
-                .unwrap_or(false);
-        if is_year {
-            continue;
-        }
-        // A bare run must be the whole clipboard text, otherwise "125000" inside
-        // any longer sentence would be burned as a secret.
-        let whole = run.len() == normalized_digits.len();
-        // A rounded number is a price/amount, not a code: 125000, 500000, 1000000.
-        // Real OTPs have no such structure.
-        let is_round = run.trim_end_matches('0').len() <= run.len().saturating_sub(3);
-        if is_round && !otp_context {
-            continue;
-        }
-        let strong_length = run.len() >= 6;
-        if whole && (strong_length || otp_context) {
-            return (
-                ContentCategory::SensitiveOtp,
-                Some(r#"{"kind":"otp"}"#.to_string()),
-            );
-        }
-        if !whole && otp_context && run.len() >= 4 {
-            return (
-                ContentCategory::SensitiveOtp,
-                Some(r#"{"kind":"otp"}"#.to_string()),
-            );
-        }
+    // 5. Sensitive / OTP. A false positive here deletes the user's text after the
+    //    auto-burn delay, so the rules are deliberately narrow.
+    let is_code = looks_like_code(trimmed);
+    if looks_like_otp(trimmed, is_code) {
+        return (
+            ContentCategory::SensitiveOtp,
+            Some(r#"{"kind":"otp"}"#.to_string()),
+        );
     }
 
-    // 6. Code heuristics.
-    //
-    // A single substring match was far too loose: English prose that happens to
-    // contain "wallet", "classic", "importantly" or "return" was labelled Code,
-    // because "let ", "class " and "return " were searched as plain substrings.
-    // Two cheap guards keep the useful cases:
-    //  * keywords must sit on a token boundary (`let ` inside `wallet` does not
-    //    count),
-    //  * at least two *different* markers must be present, which prose almost never
-    //    satisfies but any real snippet does.
-    let code_markers = [
-        "fn ", "pub fn ", "const ", "let ", "var ", "function ", "import ", "export ",
-        "class ", "struct ", "impl ", "SELECT ", "INSERT ", "UPDATE ", "DELETE ",
-        "<!DOCTYPE", "<html", "def ", "async def ", "return ", "=>", "package ",
-        "#include", "public static", "console.log", "printf(",
-    ];
-    if trimmed.contains('\n') {
-        let hits = code_markers
-            .iter()
-            .filter(|m| contains_at_token_start(trimmed, m))
-            .count();
-        if hits >= 2 {
-            return (ContentCategory::Code, None);
-        }
+    // 6. Code.
+    if is_code {
+        return (ContentCategory::Code, None);
     }
 
     (ContentCategory::Text, None)
@@ -393,5 +434,44 @@ mod tests {
         // A real snippet still is code (several markers on their own tokens).
         let code = "fn main() {\n    let x = 1;\n    return x;\n}";
         assert_eq!(classify_text(code).0, ContentCategory::Code);
+    }
+
+    #[test]
+    fn a_card_number_inside_a_message_keeps_the_message() {
+        for t in [
+            "لطفا به کارت 6037-9912-3456-7893 واریز کن به نام علی",
+            "date 20261223 ref 44000003",
+            "invoice 20261223 amount 1250000 id 0",
+        ] {
+            assert_eq!(classify_text(t).0, ContentCategory::Text, "{t}");
+        }
+        for t in ["6037991234567893", " ۶۰۳۷ ۹۹۱۲ ۳۴۵۶ ۷۸۹۳\n", "6037 - 9912 - 3456 - 7893"] {
+            assert_eq!(classify_text(t).0, ContentCategory::BankCard, "{t}");
+        }
+    }
+
+    #[test]
+    fn ordinary_text_is_never_burned() {
+        for t in [
+            "shopping list: meet at 4521 Elm street tomorrow, bring documents",
+            "Please decode this file and check build 48213 before the meeting",
+            "کدام اتاق؟ جلسه ساعت 10 در ساختمان 2150 است",
+            "const code = 1;\nlet port = 8080;\nreturn code;",
+            "کد پستی ۳۳۴۵۶",
+            "کد پیگیری: 123456",
+            "HTTP error code 50312",
+            "با تایید مدیر، سفارش 48213 ارسال شد",
+            "یکبار دیگر ساعت 1430 زنگ بزن",
+            "At one time we had 4521 members",
+        ] {
+            assert_ne!(classify_text(t).0, ContentCategory::SensitiveOtp, "{t}");
+        }
+        for t in [
+            "8351 is your code",
+            "بانک ملت\nخرید\nمبلغ 1,500,000\nرمز 482915\nزمان 12:30",
+            "رمزِ پویا: ۵۸۲۱۷",
+        ] {
+            assert_eq!(classify_text(t).0, ContentCategory::SensitiveOtp, "{t}");
+        }
     }
 }

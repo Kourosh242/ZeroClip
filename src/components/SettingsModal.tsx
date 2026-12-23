@@ -63,7 +63,7 @@ export function SettingsModal() {
     await saveSettings({
       ...draft,
       excluded_apps: excludedText
-        .split(",")
+        .split(/[,،;؛]/)
         .map((a) => a.trim())
         .filter((a) => a.length > 0),
     });

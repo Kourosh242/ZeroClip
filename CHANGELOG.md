@@ -1,5 +1,41 @@
 # Changelog
 
+## [1.6.0] - 2026-12-23
+
+> 47 unit tests. Anything that needs a real desktop (tray, focus, pasting, Windows
+> clipboard history) is covered by §14 of [`docs/TESTING.md`](./docs/TESTING.md).
+
+### Fixed
+- Text containing 16 digits that pass Luhn was stored as a bank card and pasting it
+  dropped everything but the digits. Only a bare card / Sheba number counts now;
+  database schema 3 re-classifies the affected items.
+- OTP detection matched `pin` in `shopping` and `کد` in `کدام`, deleting ordinary text.
+  Wording must be a whole word within 40 characters of the number, in a text of at
+  most 300 characters that is not code.
+- Opening from the tray reused a stale paste target. The monitor now tracks the last
+  application window; `Ctrl+V` is only sent after that window has the focus.
+- Tray "Clear history" deleted everything, pinned items included, without asking.
+- `Enter` in the panic-wipe dialog pasted the selected item; `Esc` hid the window and
+  left the dialog open.
+- Text actions overwrote the original item. They now add a new one (a burn timer is
+  inherited).
+- JSON prettify / minify rounded large numbers and sorted keys.
+- "Fix Persian" joined words across line breaks.
+- Search did not match Arabic vs Persian letters or digits.
+- The list was capped at 1000 items although `max_history` allows more.
+- `Ctrl+V`, `Shift+V` and similar could be registered as the global shortcut.
+- The Persian comma did not separate excluded apps.
+- Double-clicking a card button also pasted.
+- Using an item did not refresh its age, so it could be pruned.
+- Two image saves within one second overwrote each other.
+- Clicking the tray icon could not close the window (focus was lost before the click,
+  and left click also opened the menu).
+
+### Changed
+- Text larger than 2 MB is not recorded.
+- OTP / card values written by ZeroClip are excluded from Windows clipboard history
+  and cloud sync.
+
 ## [1.5.0] - 2026-12-06
 
 > CI builds the app on Windows and runs the 34 unit tests. Anything that needs a real

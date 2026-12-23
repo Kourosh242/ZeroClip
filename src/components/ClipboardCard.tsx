@@ -109,7 +109,11 @@ function ClipboardCardInner({
     <div
       id={`clip-item-${item.id}`}
       onClick={() => onSelect(item.id)}
-      onDoubleClick={() => onPaste(item.id)}
+      onDoubleClick={(e) => {
+        // A fast second click on pin / delete / save must not paste the item.
+        if ((e.target as HTMLElement).closest("button")) return;
+        onPaste(item.id);
+      }}
       onContextMenu={(e) => onContextMenu(e, item)}
       className={`group flex items-start gap-3 rounded-xl px-3 py-2.5 cursor-pointer transition-colors ${
         isSelected

@@ -6,7 +6,9 @@
 //! * `CF_HDROP` (files copied in Explorer) capture / restore.
 //! * Working-set trimming for this process and its `msedgewebview2.exe` children.
 
+use crate::rules::{classify_foreground, Foreground};
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE};
@@ -302,38 +304,27 @@ fn window_class(hwnd: isize) -> String {
     String::from_utf16_lossy(&buf[..len as usize])
 }
 
-/// Can this window be the target of a synthetic Ctrl+V?
-///
-/// Rejects the cases that would send the keystroke nowhere useful: no window, a
-/// hidden/minimised window, our own window (the WebView), and the taskbar or tray
-/// (opening ZeroClip from the tray makes the shell the foreground window).
-pub fn is_usable_paste_target(hwnd: isize) -> bool {
+/// What `hwnd` means as a target for a synthetic Ctrl+V.
+fn foreground_kind(hwnd: isize) -> Foreground {
     if hwnd == 0 || unsafe { IsWindow(hwnd as _) } == 0 {
-        return false;
+        return Foreground::Ignore;
     }
-    if unsafe { IsWindowVisible(hwnd as _) } == 0 {
-        return false;
-    }
-    // Never target our own window (the WebView) - pasting into ourselves is a no-op.
+    let visible = unsafe { IsWindowVisible(hwnd as _) } != 0;
+    // Never target our own window (the WebView or our own dialogs).
     let mut pid: u32 = 0;
     unsafe { GetWindowThreadProcessId(hwnd as _, &mut pid) };
-    if pid != 0 && pid == std::process::id() {
-        return false;
-    }
+    let is_own = pid != 0 && pid == std::process::id();
+    classify_foreground(&window_class(hwnd), is_own, visible)
+}
 
-    let class = window_class(hwnd);
-    if class.is_empty() {
-        return false;
+/// Updates `slot` from the current foreground window (see [`Foreground`]).
+pub fn track_paste_target(slot: &AtomicIsize) {
+    let hwnd = foreground_window();
+    match foreground_kind(hwnd) {
+        Foreground::App => slot.store(hwnd, Ordering::Relaxed),
+        Foreground::Desktop => slot.store(0, Ordering::Relaxed),
+        Foreground::Ignore => {}
     }
-    // Windows 11 taskbar and the classic tray/menu host.
-    const SHELL_CLASSES: [&str; 5] = [
-        "Shell_TrayWnd",
-        "Shell_SecondaryTrayWnd",
-        "Progman",
-        "WorkerW",
-        "NotifyIconOverflowWindow",
-    ];
-    !SHELL_CLASSES.iter().any(|c| class.eq_ignore_ascii_case(c))
 }
 
 /// Gives focus back to `hwnd`. Windows only allows `SetForegroundWindow` from the

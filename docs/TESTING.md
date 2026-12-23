@@ -1,4 +1,4 @@
-# ZeroClip v1.5.0 — Manual Windows test checklist
+# ZeroClip v1.6.0 — Manual Windows test checklist
 
 **Who this is for:** the maintainer, on a real Windows 10/11 machine.
 **Why:** CI on GitHub only proves that the code *compiles*, that the unit tests pass and
@@ -8,9 +8,9 @@ is manual. Do not mark the release "tested" until you have walked through it.
 
 Record the result of each item as `PASS` / `FAIL` / `N/A` and keep this file updated.
 
-- Build under test: `ZeroClip_1.5.0_x64-setup.exe` (and `_x86` if you have a 32-bit VM).
+- Build under test: `ZeroClip_1.6.0_x64-setup.exe` (and `_x86` if you have a 32-bit VM).
 - Suggested hardware: one normal machine **and**, if possible, a copy of the real
-  v1.4.0 profile (see §8) before installing 1.5.0 over it.
+  1.5.0 profile (see §14.10) before installing 1.6.0 over it.
 
 ---
 
@@ -18,7 +18,7 @@ Record the result of each item as `PASS` / `FAIL` / `N/A` and keep this file upd
 
 | # | Steps | Expected |
 | :-- | :-- | :-- |
-| 1.1 | Install 1.5.0, start it, press `Alt+V`, copy something, close with `✕`. | Window shows, item appears. |
+| 1.1 | Install 1.6.0, start it, press `Alt+V`, copy something, close with `✕`. | Window shows, item appears. |
 | 1.2 | Quit from the tray ("Quit ZeroClip"), start again, press `Alt+V`. | History is still there (same master key). |
 | 1.3 | Repeat quit/start 5×. | Never a blank/white window. |
 | 1.4 | Show → `Esc` → show → `Esc` … 20×. | Window renders every time; no webview "white flash" and no dead window. |
@@ -157,7 +157,7 @@ Put the measured values into `README.md` (fa) and `README.en.md` (en). Do not gu
   `Shift+Enter` = copy; formatted variant in the Quick Actions menu.
 - Sheba/IBAN (`IR` + 24 digits) detection works.
 - Persian fix engine: `sghl` → `سلام`, `ي`/`ك` → `ی`/`ک`, digits conversion both ways.
-- JSON / JWT / Base64 / SHA-256 / MD5 transforms update the item in place and copy it.
+- JSON / JWT / Base64 / SHA-256 / MD5 transforms add a new item, keep the original, and copy the result.
 - Transform to a text that already exists → toast, no crash, no duplicate.
 - `12,345.50` through the keyboard fix stays `12,345.50` (digits/punctuation untouched).
 - Both installers show English **and** Farsi in the NSIS language selector.
@@ -177,7 +177,7 @@ When everything is checked, fill in the memory table, add the demo GIF
 | 12.4 | Reinstall 1.5.0 over 12.2's install (run the setup again, keep the folder page untouched). | The remembered folder is pre-filled and setup installs into the same folder. |
 | 12.5 | Copy text in Notepad, `Alt+V`, click an item that does **not** need a transform. | The text is pasted into Notepad (focus goes back to Notepad, not to another window). |
 | 12.6 | Same, but with the Telegram/Word window behind another window (focus the other window first, then `Alt+V` and pick). | The paste lands in the window that was active when you pressed the hotkey. |
-| 12.7 | Create two items with the same text, use a Quick Action (e.g. uppercase) on one of them so the result equals the other. | Toast says an identical item already existed; the card does **not** show the old pre-transform text. |
+| 12.7 | Create two items with the same text, use a Quick Action (e.g. digits to English) on one of them so the result equals the other. | Toast says an identical item already existed; the card does **not** show the old pre-transform text. |
 | 12.8 | Delete single items repeatedly (10–20 cards, some with images), then check the size of `%APPDATA%\com.kourosh242.zeroclip\*.db`. | The file does not keep growing after each delete; it is reclaimed once free pages dominate. |
 | 12.9 | Open Settings → check "Download and install" after a restart when the update banner was shown earlier. | The update is downloaded and installed (no "No update has been checked yet"). |
 
@@ -200,3 +200,18 @@ When everything is checked, fill in the memory table, add the demo GIF
 | 13.13 | Deny autostart (e.g. group policy off) and toggle "start with Windows", Save. | Settings do **not** close; an error is shown. |
 | 13.14 | Rename/corrupt one field in the settings JSON (advanced), restart. | Other settings are kept (defaults only for the broken field). |
 | 13.15 | Start a password manager **as Administrator**, copy a secret from it. | The app is still recognised in the excluded list (nothing captured). |
+
+## 14. v1.6.0 fixes
+
+| # | Steps | Expected |
+| :-- | :-- | :-- |
+| 14.1 | Copy `لطفا به کارت 6037-9912-3456-7893 واریز کن`, paste it from ZeroClip. | The whole sentence is pasted; category is Text. |
+| 14.2 | Copy a shopping list containing a 4-digit house number, wait 90 s. | Still there. |
+| 14.3 | Use Notepad, click the desktop, open ZeroClip, press `Enter`. | Nothing is typed anywhere; the item is on the clipboard. |
+| 14.4 | Use Notepad, then left-click the tray icon (also from the overflow flyout), pick an item. | Pasted into Notepad. |
+| 14.5 | Tray → Clear history. Press `Enter` immediately; then repeat and confirm. | First: nothing deleted. Second: only unpinned items are deleted. |
+| 14.6 | With the window open, left-click the tray icon; click it again. | Hides, then shows. No menu on left click; menu on right click. |
+| 14.7 | Settings → shortcut: press `Ctrl+V`, `Shift+V`, `Alt+F4`, then `Ctrl+Shift+V`. | Only the last one is accepted. |
+| 14.8 | Paste an OTP and a card from ZeroClip, open `Win+V`. | ZeroClip's writes are not listed. |
+| 14.9 | Copy more than 2 MB of text. | Not recorded; the app stays responsive. |
+| 14.10 | Upgrade a real 1.5.0 profile that has a message wrongly shown as a bank card. | The item is Text again; auto-delete-days is unchanged. |

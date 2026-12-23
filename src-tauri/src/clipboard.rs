@@ -7,7 +7,7 @@
 //! user-editable exclusion list. Skipped content is never read into memory.
 
 use crate::db::Database;
-use std::sync::atomic::{AtomicBool, AtomicU32};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32};
 use std::sync::Arc;
 use tauri::AppHandle;
 
@@ -17,8 +17,9 @@ pub fn start_clipboard_listener(
     db: Arc<Database>,
     incognito: Arc<AtomicBool>,
     skip_seq: Arc<AtomicU32>,
+    paste_target: Arc<AtomicIsize>,
 ) {
-    std::thread::spawn(move || run(app, db, incognito, skip_seq));
+    std::thread::spawn(move || run(app, db, incognito, skip_seq, paste_target));
 }
 
 #[cfg(not(windows))]
@@ -27,6 +28,7 @@ pub fn start_clipboard_listener(
     _db: Arc<Database>,
     _incognito: Arc<AtomicBool>,
     _skip_seq: Arc<AtomicU32>,
+    _paste_target: Arc<AtomicIsize>,
 ) {
 }
 
@@ -39,7 +41,13 @@ enum Captured {
 }
 
 #[cfg(windows)]
-fn run(app: AppHandle, db: Arc<Database>, incognito: Arc<AtomicBool>, skip_seq: Arc<AtomicU32>) {
+fn run(
+    app: AppHandle,
+    db: Arc<Database>,
+    incognito: Arc<AtomicBool>,
+    skip_seq: Arc<AtomicU32>,
+    paste_target: Arc<AtomicIsize>,
+) {
     use crate::winclip;
     use arboard::Clipboard;
     use std::sync::atomic::Ordering;
@@ -54,6 +62,7 @@ fn run(app: AppHandle, db: Arc<Database>, incognito: Arc<AtomicBool>, skip_seq: 
 
     loop {
         std::thread::sleep(Duration::from_millis(250));
+        winclip::track_paste_target(&paste_target);
 
         let seq = winclip::sequence_number();
         if seq == last_seq {
@@ -144,6 +153,9 @@ fn capture(
 
     // 2. Text
     if let Ok(text) = cb.get_text() {
+        if text.len() > crate::rules::MAX_TEXT_BYTES {
+            return Captured::TooLarge;
+        }
         if !text.trim().is_empty() {
             let (category, metadata) = classify_text(&text);
             let expires_at = if settings.auto_burn_enabled && category == ContentCategory::SensitiveOtp {

@@ -12,6 +12,8 @@ interface ClipState {
   settings: AppSettings;
   isSettingsOpen: boolean;
   isActionsOpen: boolean;
+  /** Which destructive action is waiting for confirmation. */
+  confirmDialog: "panic" | "clear" | null;
   toastMessage: string | null;
   shortcutError: string | null;
   /** False while the window is hidden: nothing is fetched, no list is kept in memory. */
@@ -25,6 +27,7 @@ interface ClipState {
   setWindowVisible: (visible: boolean) => void;
   setSettingsOpen: (open: boolean) => void;
   setActionsOpen: (open: boolean) => void;
+  setConfirmDialog: (kind: "panic" | "clear" | null) => void;
   showToast: (msg: string) => void;
   resetForHide: () => void;
 
@@ -35,10 +38,11 @@ interface ClipState {
   togglePin: (id: number) => Promise<void>;
   deleteItem: (id: number) => Promise<void>;
   panicWipe: () => Promise<void>;
+  clearUnpinned: () => Promise<void>;
   pasteItem: (id: number, autoPaste?: boolean, variant?: string) => Promise<void>;
   saveImage: (id: number) => Promise<void>;
   toggleIncognito: () => Promise<void>;
-  transformItemInPlace: (id: number, action: string) => Promise<void>;
+  transformItem: (id: number, action: string) => Promise<void>;
   hideWindow: () => Promise<void>;
 }
 
@@ -65,6 +69,10 @@ function errText(err: unknown): string {
   return typeof err === "string" ? err : err instanceof Error ? err.message : String(err);
 }
 
+// Everything the history can hold (pinned items come on top of `max_history`).
+// The list itself renders in pages of 50.
+const LIST_LIMIT = 20000;
+
 // Ignore out-of-order responses (fast typing / quick filter changes).
 let fetchSeq = 0;
 
@@ -77,6 +85,7 @@ export const useClipStore = create<ClipState>((set, get) => ({
   settings: DEFAULT_SETTINGS,
   isSettingsOpen: false,
   isActionsOpen: false,
+  confirmDialog: null,
   toastMessage: null,
   shortcutError: null,
   windowVisible: false,
@@ -88,6 +97,12 @@ export const useClipStore = create<ClipState>((set, get) => ({
   setWindowVisible: (windowVisible) => set({ windowVisible }),
   setSettingsOpen: (isSettingsOpen) => set({ isSettingsOpen }),
   setActionsOpen: (isActionsOpen) => set({ isActionsOpen }),
+  setConfirmDialog: (confirmDialog) =>
+    set(
+      confirmDialog
+        ? { confirmDialog, isSettingsOpen: false, isActionsOpen: false }
+        : { confirmDialog }
+    ),
   showToast: (msg) => {
     set({ toastMessage: msg });
     setTimeout(() => {
@@ -110,6 +125,7 @@ export const useClipStore = create<ClipState>((set, get) => ({
       selectedId: null,
       isSettingsOpen: false,
       isActionsOpen: false,
+      confirmDialog: null,
       toastMessage: null,
     });
   },
@@ -117,15 +133,10 @@ export const useClipStore = create<ClipState>((set, get) => ({
   fetchItems: async () => {
     if (!get().windowVisible) return;
     const my = ++fetchSeq;
-    const { searchQuery, activeFilter, settings } = get();
-    // The list page must be able to show everything the user allowed to keep:
-    // `max_history` goes up to 5000 while this used to be a hard 200, so items
-    // past the 200th could only be reached by searching - and that result was
-    // capped too. A search still returns at most `max_history` rows.
-    const limit = Math.max(200, Math.min(settings.max_history ?? 500, 5000));
+    const { searchQuery, activeFilter } = get();
     try {
       const items = await invoke<ClipboardItem[]>("get_items", {
-        limit,
+        limit: LIST_LIMIT,
         query: searchQuery.trim() || null,
         filter: activeFilter === "all" ? null : activeFilter,
       });
@@ -199,6 +210,12 @@ export const useClipStore = create<ClipState>((set, get) => ({
     set({ items: [], selectedId: null });
   },
 
+  clearUnpinned: async () => {
+    await invoke("clear_unpinned");
+    set({ selectedId: null });
+    await get().fetchItems();
+  },
+
   pasteItem: async (id, autoPaste = true, variant) => {
     try {
       await invoke("paste_item_by_id", { id, autoPaste, variant: variant ?? null });
@@ -225,17 +242,14 @@ export const useClipStore = create<ClipState>((set, get) => ({
     }
   },
 
-  transformItemInPlace: async (id, action) => {
-    // The command returns `{ item, duplicate }`: `duplicate` is true when an
-    // identical item already existed, so the history row was left untouched and
-    // only the clipboard changed.
+  transformItem: async (id, action) => {
+    // The command returns `{ item, duplicate }`. The result is a *new* item (the
+    // original stays); `duplicate` means that text was already in the history.
     const res = await invoke<{ item: ClipboardItem; duplicate: boolean }>(
       "transform_clipboard_item",
       { id, action }
     );
-    // The item can change category (a bank card becomes plain text) or vanish
-    // from the active filter (e.g. the "Bank cards" tab), so re-read the list
-    // instead of patching a single card.
+    set({ selectedId: res.item.id });
     await get().fetchItems();
     get().showToast(
       i18n.t(res.duplicate ? "toast.transformedDuplicate" : "toast.transformed")

@@ -10,6 +10,7 @@ import { ClipboardCard } from "./components/ClipboardCard";
 import { QuickActionsMenu } from "./components/QuickActionsMenu";
 import { ContextMenu } from "./components/ContextMenu";
 import { SettingsModal } from "./components/SettingsModal";
+import { ConfirmDialog } from "./components/ConfirmDialog";
 import { ClipboardItem } from "./types";
 import { classifyBrowserShortcut } from "./utils/lockdown";
 import { useAppVersion } from "./utils/version";
@@ -34,6 +35,8 @@ export default function App() {
   const incognito = useClipStore((s) => s.incognito);
   const isSettingsOpen = useClipStore((s) => s.isSettingsOpen);
   const isActionsOpen = useClipStore((s) => s.isActionsOpen);
+  const confirmDialog = useClipStore((s) => s.confirmDialog);
+  const setConfirmDialog = useClipStore((s) => s.setConfirmDialog);
   const toastMessage = useClipStore((s) => s.toastMessage);
   const shortcutError = useClipStore((s) => s.shortcutError);
   const shortcut = useClipStore((s) => s.settings.shortcut);
@@ -83,8 +86,15 @@ export default function App() {
         fetchShortcutStatus();
         fetchItems();
         setTimeout(() => {
+          if (useClipStore.getState().confirmDialog) return;
           document.getElementById("zeroclip-search-input")?.focus();
         }, 30);
+      })
+    );
+    add(
+      listen("confirm-clear", () => {
+        setContextMenu(null);
+        setConfirmDialog("clear");
       })
     );
     add(
@@ -106,6 +116,7 @@ export default function App() {
     fetchShortcutStatus,
     resetForHide,
     setWindowVisible,
+    setConfirmDialog,
   ]);
 
   // Server-side search/filter (debounced while typing). Also runs once when visible.
@@ -149,7 +160,8 @@ export default function App() {
   const live = useRef({ selectedItem, modalOpen: false });
   live.current = {
     selectedItem,
-    modalOpen: isSettingsOpen || isActionsOpen || contextMenu !== null,
+    modalOpen:
+      isSettingsOpen || isActionsOpen || contextMenu !== null || confirmDialog !== null,
   };
 
   // Layer 1: capture phase, matched on the physical key (works with Persian layout).
@@ -185,13 +197,15 @@ export default function App() {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
-        if (contextMenu) setContextMenu(null);
+        if (confirmDialog) setConfirmDialog(null);
+        else if (contextMenu) setContextMenu(null);
         else if (isSettingsOpen) setSettingsOpen(false);
         else if (isActionsOpen) setActionsOpen(false);
         else hideWindow();
         return;
       }
-      if (isSettingsOpen || isActionsOpen || contextMenu) return;
+      // The list must not react while a dialog is on top of it.
+      if (isSettingsOpen || isActionsOpen || contextMenu || confirmDialog) return;
 
       const searchValue =
         e.target instanceof HTMLInputElement ? e.target.value : "";
@@ -234,6 +248,8 @@ export default function App() {
     isSettingsOpen,
     isActionsOpen,
     contextMenu,
+    confirmDialog,
+    setConfirmDialog,
     setSelectedId,
     setActionsOpen,
     setSettingsOpen,
@@ -354,6 +370,7 @@ export default function App() {
       )}
 
       {isSettingsOpen && <SettingsModal />}
+      <ConfirmDialog />
     </div>
   );
 }

@@ -12,7 +12,7 @@ interface Props {
 export function QuickActionsMenu({ item, onClose }: Props) {
   const { t } = useTranslation();
   const pasteItem = useClipStore((s) => s.pasteItem);
-  const transformItemInPlace = useClipStore((s) => s.transformItemInPlace);
+  const transformItem = useClipStore((s) => s.transformItem);
   const showToast = useClipStore((s) => s.showToast);
   const canTransform = item.category !== "image" && item.category !== "files";
 
@@ -27,7 +27,7 @@ export function QuickActionsMenu({ item, onClose }: Props) {
     e.preventDefault();
     e.stopPropagation();
     try {
-      await transformItemInPlace(item.id, action);
+      await transformItem(item.id, action);
       onClose();
     } catch (err) {
       showToast(`${t("toast.error")} ${typeof err === "string" ? err : String(err)}`);

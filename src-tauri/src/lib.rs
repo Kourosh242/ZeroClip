@@ -5,6 +5,7 @@ pub mod db;
 pub mod images;
 pub mod models;
 pub mod persian;
+pub mod rules;
 pub mod updater;
 #[cfg(windows)]
 pub mod winclip;
@@ -13,7 +14,7 @@ mod webview_ctl;
 
 use arboard::{Clipboard, ImageData};
 use db::Database;
-use models::{AppSettings, BankInfo, ClipboardItem, ContentCategory};
+use models::{AppSettings, ClipboardItem, ContentCategory};
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,6 +27,7 @@ use tauri::{
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 static LAST_SHORTCUT_TRIGGER_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_BLUR_MS: AtomicU64 = AtomicU64::new(0);
 
 fn current_epoch_ms() -> u64 {
     SystemTime::now()
@@ -56,21 +58,15 @@ fn clipboard_seq() -> u32 {
     0
 }
 
-/// The window that should receive Ctrl+V after an item is picked, or `0` when the
-/// current foreground window is not a real app (taskbar, tray, ZeroClip itself).
+/// Remembers the window that should receive Ctrl+V after an item is picked.
+/// The clipboard monitor calls the same function four times a second, so opening
+/// ZeroClip from the tray still knows which app was in use just before.
 #[cfg(windows)]
-fn paste_target_now() -> isize {
-    let hwnd = winclip::foreground_window();
-    if winclip::is_usable_paste_target(hwnd) {
-        hwnd
-    } else {
-        0
-    }
+fn remember_paste_target(slot: &AtomicIsize) {
+    winclip::track_paste_target(slot);
 }
 #[cfg(not(windows))]
-fn paste_target_now() -> isize {
-    0
-}
+fn remember_paste_target(_slot: &AtomicIsize) {}
 
 #[cfg(windows)]
 fn restore_focus_and_wait(hwnd: isize, timeout_ms: u64) -> bool {
@@ -147,11 +143,7 @@ fn show_main_window(app: &AppHandle) {
     // Remember who had focus: after the user picks an item, Ctrl+V must go there,
     // not to whatever Windows happens to activate.
     if let Some(state) = app.try_state::<AppState>() {
-        let target = paste_target_now();
-        // Only overwrite a known-good target with another known-good one.
-        if target != 0 {
-            state.paste_target.store(target, Ordering::Relaxed);
-        }
+        remember_paste_target(&state.paste_target);
     }
     if let Some(win) = app.get_webview_window("main") {
         // The WebView must be visible/active again BEFORE the window is shown.
@@ -199,6 +191,25 @@ fn toggle_spotlight_window(app: &AppHandle) {
     }
 }
 
+/// Tray icon click: clicking it blurs the window first, so this cannot use the
+/// same "is it focused?" test as the hotkey.
+fn toggle_from_tray(app: &AppHandle) {
+    let Some(win) = app.get_webview_window("main") else {
+        return;
+    };
+    let hide = rules::should_hide_on_tray_click(
+        win.is_visible().unwrap_or(false),
+        win.is_minimized().unwrap_or(false),
+        win.is_focused().unwrap_or(false),
+        current_epoch_ms().saturating_sub(LAST_BLUR_MS.load(Ordering::Relaxed)),
+    );
+    if hide {
+        hide_main_window(app);
+    } else {
+        show_main_window(app);
+    }
+}
+
 #[cfg(windows)]
 fn simulate_ctrl_v() {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -239,6 +250,33 @@ fn simulate_ctrl_v() {}
 
 // ------------------------------------------------------------------ clipboard writes
 
+/// Puts text on the clipboard. Secrets are kept out of Windows clipboard history
+/// (Win+V) and cloud sync.
+fn set_clipboard_text(cb: &mut Clipboard, text: String, sensitive: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    let result = {
+        use arboard::SetExtWindows;
+        if sensitive {
+            cb.set().exclude_from_history().exclude_from_cloud().text(text)
+        } else {
+            cb.set_text(text)
+        }
+    };
+    #[cfg(not(windows))]
+    let result = {
+        let _ = sensitive;
+        cb.set_text(text)
+    };
+    result.map_err(|e| format!("Failed to set text: {}", e))
+}
+
+fn is_sensitive(category: &ContentCategory) -> bool {
+    matches!(
+        category,
+        ContentCategory::SensitiveOtp | ContentCategory::BankCard
+    )
+}
+
 /// Writes an item to the Windows clipboard in its *native* format (text, image bitmap,
 /// or file list) and remembers the resulting sequence number so the monitor ignores it.
 fn write_item_to_clipboard(
@@ -269,23 +307,20 @@ fn write_item_to_clipboard(
             set_files(&paths)?;
         }
         _ => {
-            let mut text = item.content.clone();
-            if item.category == ContentCategory::BankCard {
-                if let Some(bank) = item
-                    .metadata
-                    .as_deref()
-                    .and_then(|m| serde_json::from_str::<BankInfo>(m).ok())
-                {
-                    text = if variant == Some("formatted_card") {
+            // Decided from the content itself, not from stored metadata: the short
+            // card form is only used when the whole text is a card / Sheba number.
+            let text = match classifier::detect_bank_card(&item.content) {
+                Some(bank) if item.category == ContentCategory::BankCard => {
+                    if variant == Some("formatted_card") {
                         bank.formatted_card
                     } else {
                         bank.raw_card
-                    };
+                    }
                 }
-            }
+                _ => item.content.clone(),
+            };
             let mut cb = Clipboard::new().map_err(|e| format!("Clipboard error: {}", e))?;
-            cb.set_text(text)
-                .map_err(|e| format!("Failed to set text: {}", e))?;
+            set_clipboard_text(&mut cb, text, is_sensitive(&item.category))?;
         }
     }
     state.skip_seq.store(clipboard_seq(), Ordering::Relaxed);
@@ -302,7 +337,7 @@ fn get_items(
     filter: Option<String>,
 ) -> Result<Vec<ClipboardItem>, String> {
     state.db.get_items(
-        limit.unwrap_or(200).clamp(1, 1000),
+        limit.unwrap_or(200).clamp(1, rules::MAX_LIST_ITEMS),
         query.as_deref(),
         filter.as_deref(),
     )
@@ -321,6 +356,11 @@ fn delete_item(state: State<'_, AppState>, id: i64) -> Result<(), String> {
 #[tauri::command]
 fn clear_all(state: State<'_, AppState>) -> Result<(), String> {
     state.db.clear_all()
+}
+
+#[tauri::command]
+fn clear_unpinned(state: State<'_, AppState>) -> Result<(), String> {
+    state.db.clear_unpinned()
 }
 
 #[tauri::command]
@@ -347,27 +387,26 @@ fn paste_item_by_id(
     let item = state.db.get_item_by_id(id)?;
     write_item_to_clipboard(&state, &item, variant.as_deref())?;
     drop(item);
+    state.db.touch(id);
     let target = state.paste_target.load(Ordering::Relaxed);
-    let auto = auto_paste.unwrap_or(true);
 
     // Order matters: Windows only lets the *current* foreground process hand focus
     // away (SetForegroundWindow rules), so focus is handed back BEFORE ZeroClip is
     // hidden - but without blocking the UI thread while waiting for it.
-    let handed_back = if auto {
-        hand_focus_back(target)
-    } else {
-        false
-    };
+    let auto = auto_paste.unwrap_or(true) && target != 0;
+    if auto {
+        hand_focus_back(target);
+    }
     hide_main_window(&app);
 
     if auto {
-        // Then wait (off the UI thread) until the target really owns the
-        // foreground and send Ctrl+V.
+        // Ctrl+V is sent only once the target really owns the foreground. If it
+        // never does, the item stays on the clipboard and nothing is typed into
+        // some other window.
         std::thread::spawn(move || {
-            if !handed_back || !restore_focus_and_wait(target, 300) {
-                std::thread::sleep(std::time::Duration::from_millis(120));
+            if restore_focus_and_wait(target, 500) {
+                simulate_ctrl_v();
             }
-            simulate_ctrl_v();
         });
     }
     Ok(())
@@ -393,10 +432,10 @@ fn save_image_by_id(
     let dir = base.join("ZeroClip");
     std::fs::create_dir_all(&dir).map_err(|e| format!("Cannot create folder: {}", e))?;
     let name = chrono::Local::now()
-        .format("ZeroClip_%Y%m%d_%H%M%S.png")
+        .format("ZeroClip_%Y%m%d_%H%M%S")
         .to_string();
-    let path = dir.join(name);
-    std::fs::write(&path, &png).map_err(|e| format!("Cannot save image: {}", e))?;
+    let path = rules::write_unique(&dir, &name, "png", &png)
+        .map_err(|e| format!("Cannot save image: {}", e))?;
     Ok(path.to_string_lossy().to_string())
 }
 
@@ -429,6 +468,12 @@ fn update_shortcut(
     old_shortcut: String,
     new_shortcut: String,
 ) -> Result<(), String> {
+    if !rules::is_safe_shortcut(&new_shortcut) {
+        return Err(format!(
+            "{} would take over normal typing; use Alt, Win or Ctrl+Shift",
+            new_shortcut
+        ));
+    }
     let gs = app.global_shortcut();
     if old_shortcut != new_shortcut || !gs.is_registered(new_shortcut.as_str()) {
         gs.register(new_shortcut.as_str())
@@ -486,7 +531,7 @@ fn transform_text(text: String, action: String) -> Result<String, String> {
 #[derive(serde::Serialize)]
 pub struct TransformResult {
     item: ClipboardItem,
-    /// True when the transformed text already existed and the row was not rewritten.
+    /// True when the transformed text already existed in the history.
     duplicate: bool,
 }
 
@@ -496,47 +541,32 @@ fn transform_clipboard_item(
     action: String,
     state: State<'_, AppState>,
 ) -> Result<TransformResult, String> {
-    let item = state.db.get_item_by_id(id)?;
-    if matches!(item.category, ContentCategory::Image | ContentCategory::Files) {
+    let original = state.db.get_item_by_id(id)?;
+    if matches!(
+        original.category,
+        ContentCategory::Image | ContentCategory::Files
+    ) {
         return Err("Text actions are not available for images and files".to_string());
     }
-    let original = item.clone();
-    let transformed = transform_text(item.content, action)?;
+    let transformed = transform_text(original.content.clone(), action)?;
+    if transformed.len() > rules::MAX_TEXT_BYTES {
+        return Err("The result is too large".to_string());
+    }
     let (category, metadata) = classifier::classify_text(&transformed);
+    let (mut item, duplicate) =
+        state
+            .db
+            .add_transformed(&original, &transformed, &category, metadata.as_deref())?;
 
-    let mut duplicate = false;
-    let result = match state
-        .db
-        .update_item_in_place(id, &transformed, &category, metadata.as_deref())
-    {
-        Ok(updated) => updated,
-        // Another item already holds exactly this text: just copy it, leave the list as is.
-        Err(e) if e == "DUPLICATE" => {
-            duplicate = true;
-            original
-        }
-        Err(e) => return Err(e),
-    };
-
+    let sensitive = is_sensitive(&original.category) || is_sensitive(&category);
     if let Ok(mut cb) = Clipboard::new() {
-        if cb.set_text(transformed.clone()).is_ok() {
+        if set_clipboard_text(&mut cb, transformed, sensitive).is_ok() {
             state.skip_seq.store(clipboard_seq(), Ordering::Relaxed);
         }
     }
 
-    let mut out = result;
-    if duplicate {
-        // The clipboard holds `transformed`; showing the old card content next to
-        // the "copied" toast would be inconsistent.
-        out.content = transformed;
-        out.category = category;
-        out.metadata = metadata;
-    }
-    out.content = db::truncate_preview(out.content);
-    Ok(TransformResult {
-        item: out,
-        duplicate,
-    })
+    item.content = db::truncate_preview(item.content);
+    Ok(TransformResult { item, duplicate })
 }
 
 // ------------------------------------------------------------------ app entry
@@ -565,6 +595,9 @@ pub fn run() {
                 .build(),
         )
         .on_window_event(|window, event| {
+            if let tauri::WindowEvent::Focused(false) = event {
+                LAST_BLUR_MS.store(current_epoch_ms(), Ordering::Relaxed);
+            }
             // Alt+F4 / taskbar close hides to the tray instead of quitting (clipboard
             // monitoring keeps running). "Quit ZeroClip" in the tray menu exits.
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -619,13 +652,14 @@ pub fn run() {
             let quit_i = MenuItem::with_id(app, "quit", t_quit, true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_i, &incognito_i, &clear_i, &quit_i])?;
 
-            let db_tray = Arc::clone(&db);
             let incog_tray = Arc::clone(&incognito);
 
             if let Some(tray_icon) = app.default_window_icon() {
                 TrayIconBuilder::new()
                     .icon(tray_icon.clone())
                     .menu(&menu)
+                    // Left click toggles the window; the menu is on right click.
+                    .show_menu_on_left_click(false)
                     .on_menu_event(move |app, event| match event.id.as_ref() {
                         "show" => show_main_window(app),
                         "incognito" => {
@@ -633,8 +667,9 @@ pub fn run() {
                             let _ = app.emit("incognito-changed", !prev);
                         }
                         "clear" => {
-                            let _ = db_tray.clear_all();
-                            let _ = app.emit("clipboard-updated", ());
+                            // Never delete from the menu directly: ask first.
+                            show_main_window(app);
+                            let _ = app.emit("confirm-clear", ());
                         }
                         "quit" => {
                             app.exit(0);
@@ -648,17 +683,19 @@ pub fn run() {
                             ..
                         } = event
                         {
-                            toggle_spotlight_window(tray.app_handle());
+                            toggle_from_tray(tray.app_handle());
                         }
                     })
                     .build(app)?;
             }
 
+            let paste_target = Arc::new(AtomicIsize::new(0));
             clipboard::start_clipboard_listener(
                 app.handle().clone(),
                 Arc::clone(&db),
                 Arc::clone(&incognito),
                 Arc::clone(&skip_seq),
+                Arc::clone(&paste_target),
             );
 
             // Background maintenance: auto-burn (OTP) and optional retention are enforced
@@ -687,7 +724,7 @@ pub fn run() {
                 incognito,
                 skip_seq,
                 shortcut_error: Mutex::new(shortcut_error),
-                paste_target: Arc::new(AtomicIsize::new(0)),
+                paste_target,
             });
             Ok(())
         })
@@ -696,6 +733,7 @@ pub fn run() {
             toggle_pin,
             delete_item,
             clear_all,
+            clear_unpinned,
             panic_wipe,
             paste_item_by_id,
             save_image_by_id,

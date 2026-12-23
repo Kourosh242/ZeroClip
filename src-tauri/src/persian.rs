@@ -30,18 +30,40 @@ pub fn fix_persian_text(input: &str) -> String {
     let mut s = input
         .replace('ي', "ی")
         .replace('ك', "ک")
-        .replace('ۀ', "هٔ")
-        .replace("  ", " ");
+        .replace('ۀ', "هٔ");
+
+    // Only spaces and tabs are touched: joining across a line break would merge
+    // two lines. Leading indentation is left as it is.
+    let spaces_re = Regex::new(r"(\S)[ \t]{2,}").unwrap();
+    s = spaces_re.replace_all(&s, "${1} ").to_string();
 
     // Fix common ZWNJ prefixes/suffixes
     let zwnj = "\u{200C}";
-    let mi_re = Regex::new(r"(^|\s)(ن?می)\s+([^\s]+)").unwrap();
+    let mi_re = Regex::new(r"(^|\s)(ن?می)[ \t]+([^\s]+)").unwrap();
     s = mi_re.replace_all(&s, format!("$1$2{}$3", zwnj)).to_string();
 
-    let ha_re = Regex::new(r"([^\s]+)\s+(ها|های|هایی|هایم|هایت|هایش|هایمان|هایتان|هایشان)(\s|$)").unwrap();
+    let ha_re = Regex::new(
+        r"([^\s]+)[ \t]+(ها|های|هایی|هایم|هایت|هایش|هایمان|هایتان|هایشان)($|[\s.،؛:!؟?)\]»])",
+    )
+    .unwrap();
     s = ha_re.replace_all(&s, format!("$1{}$2$3", zwnj)).to_string();
 
     s.trim().to_string()
+}
+
+/// Folds the differences a Persian user does not see as different: Arabic vs
+/// Persian yeh/kaf, Persian vs Latin digits, ZWNJ, short vowels, letter case.
+pub fn normalize_for_search(input: &str) -> String {
+    crate::classifier::normalize_persian_digits(input)
+        .to_lowercase()
+        .chars()
+        .filter(|c| !matches!(c, '\u{200C}' | '\u{0640}' | '\u{064B}'..='\u{0652}'))
+        .map(|c| match c {
+            'ي' | 'ى' => 'ی',
+            'ك' => 'ک',
+            _ => c,
+        })
+        .collect()
 }
 
 pub fn fix_keyboard_layout(input: &str) -> String {
@@ -104,16 +126,95 @@ pub fn fix_keyboard_layout(input: &str) -> String {
     }
 }
 
+const JSON_MAX_DEPTH: usize = 256;
+
+/// Re-indents (or minifies) JSON by moving whitespace only. Numbers, strings and
+/// key order stay byte-for-byte as they were: going through a parsed value would
+/// round large numbers and sort the keys.
+fn reformat_json(input: &str, pretty: bool) -> Result<String, String> {
+    let src = input.trim();
+    serde_json::from_str::<serde::de::IgnoredAny>(src)
+        .map_err(|e| format!("Invalid JSON: {}", e))?;
+
+    let newline = |out: &mut String, depth: usize| {
+        out.push('\n');
+        for _ in 0..depth {
+            out.push_str("  ");
+        }
+    };
+    let mut out = String::with_capacity(src.len());
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut chars = src.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_string {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                in_string = true;
+                out.push(c);
+            }
+            '{' | '[' => {
+                out.push(c);
+                while chars.peek().is_some_and(|n| n.is_whitespace()) {
+                    chars.next();
+                }
+                let close = if c == '{' { '}' } else { ']' };
+                if chars.peek() == Some(&close) {
+                    out.push(close);
+                    chars.next();
+                    continue;
+                }
+                depth += 1;
+                if depth > JSON_MAX_DEPTH {
+                    return Err("JSON is nested too deeply".to_string());
+                }
+                if pretty {
+                    newline(&mut out, depth);
+                }
+            }
+            '}' | ']' => {
+                depth = depth.saturating_sub(1);
+                if pretty {
+                    newline(&mut out, depth);
+                }
+                out.push(c);
+            }
+            ',' => {
+                out.push(c);
+                if pretty {
+                    newline(&mut out, depth);
+                }
+            }
+            ':' => {
+                out.push(c);
+                if pretty {
+                    out.push(' ');
+                }
+            }
+            c if c.is_whitespace() => {}
+            c => out.push(c),
+        }
+    }
+    Ok(out)
+}
+
 pub fn json_prettify(input: &str) -> Result<String, String> {
-    let val: serde_json::Value =
-        serde_json::from_str(input.trim()).map_err(|e| format!("Invalid JSON: {}", e))?;
-    serde_json::to_string_pretty(&val).map_err(|e| e.to_string())
+    reformat_json(input, true)
 }
 
 pub fn json_minify(input: &str) -> Result<String, String> {
-    let val: serde_json::Value =
-        serde_json::from_str(input.trim()).map_err(|e| format!("Invalid JSON: {}", e))?;
-    serde_json::to_string(&val).map_err(|e| e.to_string())
+    reformat_json(input, false)
 }
 
 pub fn decode_jwt(token: &str) -> Result<String, String> {
@@ -121,7 +222,7 @@ pub fn decode_jwt(token: &str) -> Result<String, String> {
     if parts.len() < 2 {
         return Err("Invalid JWT format".to_string());
     }
-    let decode_part = |p: &str| -> Result<serde_json::Value, String> {
+    let decode_part = |p: &str| -> Result<String, String> {
         let padded = match p.len() % 4 {
             2 => format!("{}==", p),
             3 => format!("{}=", p),
@@ -131,16 +232,16 @@ pub fn decode_jwt(token: &str) -> Result<String, String> {
         let bytes = BASE64
             .decode(standard)
             .map_err(|e| format!("Base64 error: {}", e))?;
-        serde_json::from_slice(&bytes).map_err(|e| format!("JSON error: {}", e))
+        let text = String::from_utf8(bytes).map_err(|e| format!("UTF-8 error: {}", e))?;
+        // Each part must be JSON on its own before the two are combined.
+        serde_json::from_str::<serde::de::IgnoredAny>(&text)
+            .map_err(|e| format!("JSON error: {}", e))?;
+        Ok(text)
     };
 
     let header = decode_part(parts[0])?;
     let payload = decode_part(parts[1])?;
-    let combined = serde_json::json!({
-        "header": header,
-        "payload": payload
-    });
-    serde_json::to_string_pretty(&combined).map_err(|e| e.to_string())
+    json_prettify(&format!(r#"{{"header":{header},"payload":{payload}}}"#))
 }
 
 pub fn base64_encode(input: &str) -> String {
@@ -197,5 +298,27 @@ mod keyboard_tests {
         assert_eq!(fix_keyboard_layout("سلام (تست) دنیا"), "sghl (jsj) nkdh");
         // A real layout mistake still converts.
         assert_eq!(fix_keyboard_layout("sghl"), "سلام");
+    }
+
+    #[test]
+    fn json_tools_keep_numbers_and_key_order() {
+        let src = r#"{"z":1,"a":12345678901234567890123,"m":0.1000000000000000000001,"s":"a, {b}: \" c","e":{ },"l":[1,2]}"#;
+        let pretty = json_prettify(src).unwrap();
+        assert!(pretty.starts_with("{\n  \"z\": 1,\n  \"a\": 12345678901234567890123,"));
+        assert!(pretty.contains("\"e\": {},"));
+        assert_eq!(json_minify(&pretty).unwrap(), src.replace("{ }", "{}"));
+        assert!(json_prettify("{oops}").is_err());
+    }
+
+    #[test]
+    fn persian_fix_never_joins_lines() {
+        assert_eq!(fix_persian_text("من می\nروم"), "من می\nروم");
+        assert_eq!(fix_persian_text("کتاب\nها"), "کتاب\nها");
+        assert_eq!(fix_persian_text("می روم و    کتاب ها."), "می\u{200C}روم و کتاب\u{200C}ها.");
+    }
+
+    #[test]
+    fn search_folds_arabic_letters_and_digits() {
+        assert_eq!(normalize_for_search("شماره ۱۲۳ علي ك"), normalize_for_search("شماره 123 علی ک"));
     }
 }

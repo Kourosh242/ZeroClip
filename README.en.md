@@ -1,10 +1,10 @@
 <div align="center">
   <img src="./app-icon.svg" alt="ZeroClip Logo" width="110" height="110" />
-  <h1>⚡ ZeroClip (v1.5.0)</h1>
+  <h1>⚡ ZeroClip (v1.6.0)</h1>
   <p><strong>Ultra-fast, zero-bloat, AES-256 encrypted Clipboard Manager for Windows 10 & 11</strong></p>
 
   <p>
-    <img src="https://img.shields.io/badge/Version-1.5.0-10B981?style=flat-square" alt="Version" />
+    <img src="https://img.shields.io/badge/Version-1.6.0-10B981?style=flat-square" alt="Version" />
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20(x64%20%26%20x86)-06B6D4?style=flat-square" alt="Platform" />
     <img src="https://img.shields.io/badge/Built%20with-Rust%20%26%20Tauri%20v2-orange?style=flat-square" alt="Tauri" />
     <img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="License" />
@@ -18,7 +18,7 @@
 <!-- TODO: replace with a real screen recording: ./docs/demo.gif -->
 > 🎞️ **Demo GIF:** _placeholder – `docs/demo.gif` (Alt+V → search → Enter → paste an image)._
 
-> ✅ **v1.5.0** passes CI: it compiles on Windows, the 34 unit tests pass, and the bundle job builds the app. Grab the x64 or x86 installer from [Releases](https://github.com/Kourosh242/ZeroClip/releases/latest) — each one is signed for in-app updates.
+> ✅ **v1.6.0:** CI compiles it on Windows, runs the unit tests and builds the app. Grab the x64 or x86 installer from [Releases](https://github.com/Kourosh242/ZeroClip/releases/latest) — each one is signed for in-app updates.
 
 ---
 
@@ -63,8 +63,8 @@ Want to check it yourself? Open **Task Manager → Details**, add the **Memory (
 
 ## 📥 Download & Install
 Download the latest Windows installer (x64 & x86) from [Releases](https://github.com/Kourosh242/ZeroClip/releases/latest):
-- `ZeroClip_1.5.0_x64-setup.exe` (Windows 10/11 64-bit)
-- `ZeroClip_1.5.0_x86-setup.exe` (Windows 10/11 32-bit)
+- `ZeroClip_1.6.0_x64-setup.exe` (Windows 10/11 64-bit)
+- `ZeroClip_1.6.0_x86-setup.exe` (Windows 10/11 32-bit)
 
 **About the install folder:** setup is **per-user** (no Administrator rights) and defaults to `%LOCALAPPDATA%\ZeroClip`. On the folder page you can **type** any path (for example `D:\Apps\ZeroClip`), including another drive. The chosen path is saved and later updates install there. Folders such as `C:\Program Files` are not writable for a per-user install and cannot be selected. The Browse button is Windows' legacy folder picker, which has no address bar — typing the path is the reliable way to reach another drive.
 
@@ -77,7 +77,7 @@ Download the latest Windows installer (x64 & x86) from [Releases](https://github
 **ZeroClip does _not_ protect against:**
 - **malware or any process running as the same Windows user** – it can read the clipboard itself, read the key from Credential Manager, or inject keystrokes. Treat ZeroClip like any other app in your session;
 - an attacker with administrator rights / a live memory dump while the app is unlocked;
-- secrets while they sit in the *system* clipboard (OTP auto-burn only removes ZeroClip's copy).
+- secrets while they sit in the *system* clipboard (OTP auto-burn only removes ZeroClip's copy). OTP and card values that ZeroClip itself writes are kept out of Windows clipboard history (`Win+V`) and cloud sync, but the original copy made by another app may still be there.
 
 **Password managers:** before any clipboard content is read, ZeroClip checks the Windows opt-out formats `ExcludeClipboardContentFromMonitorProcessing`, `Clipboard Viewer Ignore` and `CanIncludeInClipboardHistory` (= 0). If any is present the change is skipped entirely (nothing is read, stored or logged). The user-editable list of excluded executables (checked against the **clipboard owner**, i.e. the app that copied) is a secondary filter.
 
@@ -106,19 +106,18 @@ npx tauri signer generate --ci -w ~/.zeroclip-secrets/zeroclip.key   # asks for 
    only checks that the key is non-empty).
 3. Back up `zeroclip.key` + its password **offline** (password manager / encrypted USB).
    Never commit them; `.gitignore` covers `.tauri/`, `.secrets/`, `.zeroclip-secrets/`, `*.key`.
-4. Tag a release (`git tag v1.5.0 && git push origin v1.5.0`). The workflow builds and
+4. Tag a release (`git tag v1.6.0 && git push origin v1.6.0`). The workflow builds and
    signs both architectures, publishes the installers + `.sig` files + `latest.json`, and
    `verify-update-feed` fails if either `windows-x86_64` or `windows-i686` has no signature.
 </details>
 
-## 🚀 What's New in v1.5.0
-- **Install where you want:** type any folder on the setup page (for example `D:\Apps\ZeroClip`). The path is remembered, so later updates go to the same place.
-- **Paste lands in the right window:** ZeroClip hands focus back to the app you came from before it hides, so a paste no longer ends up somewhere else.
-- **The database stays small:** deleting items no longer leaves the file growing forever.
-- **Honest hotkey hint:** the search box no longer claims the shortcut is `Alt+V` — it shows nothing, because it is whatever you set in Settings.
-- **Smarter privacy rules:** years and prices are no longer treated as one-time codes and auto-deleted, and ordinary text is no longer labelled as code. If Panic Wipe fails, you are told instead of seeing a success message.
-- **Smoother updates:** a half-finished download no longer breaks the "download and install" button — it works again without pressing "check".
-- **From v1.4.0:** native image and file paste, the **Save Image** button, the custom right-click menu, low memory use, and signed updates.
+## 🚀 What's New in v1.6.0
+- **Your text stays intact:** a card number inside a message no longer replaces the message, and ordinary text is no longer mistaken for a one-time code.
+- **Safer paste:** opening from the tray no longer pastes into an old window.
+- **Confirmed deletion:** tray "Clear history" asks first and keeps pinned items.
+- **Text actions create a new item** and leave the original alone; JSON formatting keeps numbers and key order.
+- **Persian-aware search:** `ي/ی`, `ك/ک`, Persian/Latin digits and ZWNJ all match.
+- **Limits:** text over 2 MB is not recorded; shortcuts such as `Ctrl+V` or `Shift+V` are refused.
 
 See [CHANGELOG.md](./CHANGELOG.md) for the complete list.
 

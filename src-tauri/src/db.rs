@@ -1,6 +1,9 @@
 use crate::crypto::CryptoManager;
+use crate::classifier;
 use crate::images;
 use crate::models::{AppSettings, ClipboardItem, ContentCategory};
+use crate::persian::normalize_for_search;
+use crate::rules;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use chrono::Utc;
 use rusqlite::{params, Connection};
@@ -10,7 +13,7 @@ use std::sync::{Mutex, RwLock};
 /// Text longer than this is truncated in list responses (the full text is only read
 /// by Rust when it is pasted / transformed).
 pub const PREVIEW_MAX_CHARS: usize = 2000;
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS clipboard_items (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -123,7 +126,8 @@ impl Database {
 
     // -------------------------------------------------------------- migration
 
-    /// Returns true when a v1 -> v2 migration actually ran.
+    /// Returns true when the database was older than v2 (the caller then makes
+    /// auto-delete opt-in). Later steps must not report true.
     fn migrate(&self) -> Result<bool, String> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let ver: i64 = conn
@@ -132,7 +136,47 @@ impl Database {
         if ver >= SCHEMA_VERSION {
             return Ok(false);
         }
+        if ver < 2 {
+            self.migrate_to_v2(&conn)?;
+        }
+        self.migrate_to_v3(&conn)?;
+        Ok(ver < 2)
+    }
 
+    /// Before 1.6.0 any text whose digits added up to a card number was stored as
+    /// a bank card, and pasting it dropped the rest of the text. Re-classify those.
+    fn migrate_to_v3(&self, conn: &Connection) -> Result<(), String> {
+        let tx = conn.unchecked_transaction().map_err(sqle)?;
+        let rows: Vec<(i64, String)> = {
+            let mut stmt = tx
+                .prepare("SELECT id, encrypted_content FROM clipboard_items WHERE category = 'bank_card'")
+                .map_err(sqle)?;
+            let mapped = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(sqle)?;
+            mapped.filter_map(|r| r.ok()).collect()
+        };
+        for (id, encrypted) in rows {
+            // Undecryptable rows are left alone.
+            let Ok(plain) = self.crypto.decrypt(&encrypted) else {
+                continue;
+            };
+            if classifier::detect_bank_card(&plain).is_some() {
+                continue;
+            }
+            let (category, metadata) = classifier::classify_text(&plain);
+            tx.execute(
+                "UPDATE clipboard_items SET category = ?1, metadata = ?2 WHERE id = ?3",
+                params![category.as_str(), self.enc_meta(metadata.as_deref())?, id],
+            )
+            .map_err(sqle)?;
+        }
+        tx.execute_batch(&format!("PRAGMA user_version = {};", SCHEMA_VERSION))
+            .map_err(sqle)?;
+        tx.commit().map_err(sqle)
+    }
+
+    fn migrate_to_v2(&self, conn: &Connection) -> Result<(), String> {
         let ids: Vec<i64> = {
             let mut stmt = conn
                 .prepare("SELECT id FROM clipboard_items")
@@ -170,7 +214,7 @@ impl Database {
             };
 
             let ok = if cat == "image" {
-                self.migrate_image_row(&conn, *id, &plain)
+                self.migrate_image_row(conn, *id, &plain)
             } else {
                 let new_hash = self.content_hash(&plain);
                 let new_meta = match meta {
@@ -190,7 +234,7 @@ impl Database {
         // `PRAGMA user_version` is transactional in SQLite: it is rolled back with
         // the surrounding transaction.
         let marked = conn
-            .execute_batch(&format!("PRAGMA user_version = {};", SCHEMA_VERSION))
+            .execute_batch("PRAGMA user_version = 2;")
             .is_ok();
         let committed = marked && conn.execute_batch("COMMIT").is_ok();
         if !committed {
@@ -202,7 +246,7 @@ impl Database {
             let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
             let _ = conn.execute_batch("VACUUM;");
         }
-        Ok(true)
+        Ok(())
     }
 
     /// Converts a v1.3.0 `data:image/png;base64,...` row into thumbnail + encrypted blob.
@@ -352,36 +396,52 @@ impl Database {
         Ok(())
     }
 
-    /// Re-encrypts an item with new text. Returns `Err("DUPLICATE")` when another item
-    /// already holds exactly this text.
-    pub fn update_item_in_place(
+    /// Stores the result of a text action as a new item; the original is never
+    /// rewritten. Returns `(item, true)` when that text was already in the history.
+    pub fn add_transformed(
         &self,
-        id: i64,
-        new_content: &str,
+        original: &ClipboardItem,
+        text: &str,
         category: &ContentCategory,
         metadata: Option<&str>,
-    ) -> Result<ClipboardItem, String> {
-        let now = Utc::now().timestamp();
-        let hash = self.content_hash(new_content);
-        let encrypted = self.crypto.encrypt(new_content)?;
-        let enc_meta = self.enc_meta(metadata)?;
-        {
-            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            let res = conn.execute(
-                "UPDATE clipboard_items SET encrypted_content = ?1, content_hash = ?2, category = ?3, metadata = ?4, updated_at = ?5 WHERE id = ?6",
-                params![encrypted, hash, category.as_str(), enc_meta, now, id],
-            );
-            match res {
-                Ok(_) => {}
-                Err(rusqlite::Error::SqliteFailure(f, _))
-                    if f.code == rusqlite::ErrorCode::ConstraintViolation =>
-                {
-                    return Err("DUPLICATE".to_string());
-                }
-                Err(e) => return Err(format!("Failed to update item in-place: {}", e)),
-            }
+    ) -> Result<(ClipboardItem, bool), String> {
+        let hash = self.content_hash(text);
+        // An existing item is only moved to the top: its pin and expiry stay.
+        if self.touch_hash(&hash) {
+            return Ok((self.get_item_by_hash(&hash)?, true));
         }
+        let settings = self.get_settings();
+        // A secret must not escape auto-burn by being converted.
+        let expires_at = if *category == ContentCategory::SensitiveOtp && settings.auto_burn_enabled
+        {
+            Some(Utc::now().timestamp() + settings.auto_burn_seconds)
+        } else {
+            original.expires_at
+        };
+        self.upsert_item(text, category, metadata, expires_at, settings.max_history)?;
+        Ok((self.get_item_by_hash(&hash)?, false))
+    }
+
+    fn get_item_by_hash(&self, hash: &str) -> Result<ClipboardItem, String> {
+        let id: i64 = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            conn.query_row(
+                "SELECT id FROM clipboard_items WHERE content_hash = ?1",
+                params![hash],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("Item not found: {}", e))?
+        };
         self.get_item_by_id(id)
+    }
+
+    /// Moves an item that was just used to the top, so it is not pruned as "old".
+    pub fn touch(&self, id: i64) {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = conn.execute(
+            "UPDATE clipboard_items SET updated_at = ?1 WHERE id = ?2",
+            params![Utc::now().timestamp(), id],
+        );
     }
 
     pub fn toggle_pin(&self, id: i64) -> Result<bool, String> {
@@ -445,6 +505,19 @@ impl Database {
         Ok(())
     }
 
+    /// "Clear history": everything except pinned items.
+    pub fn clear_unpinned(&self) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute_batch(
+            "DELETE FROM image_blobs WHERE item_id IN (SELECT id FROM clipboard_items WHERE is_pinned = 0);
+             DELETE FROM clipboard_items WHERE is_pinned = 0;",
+        )
+        .map_err(sqle)?;
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let _ = conn.execute_batch("VACUUM;");
+        Ok(())
+    }
+
     /// Removes expired (auto-burn) items and, if configured, items older than
     /// `auto_delete_days`. Pinned items are never removed. Returns the number of rows removed.
     pub fn purge_expired(&self, auto_delete_days: i64) -> usize {
@@ -480,7 +553,7 @@ impl Database {
     ) -> Result<Vec<ClipboardItem>, String> {
         self.purge_expired(0);
         let q = query
-            .map(|s| s.trim().to_lowercase())
+            .map(|s| normalize_for_search(s.trim()))
             .filter(|s| !s.is_empty());
         // Read all candidate rows in one short pass, then decrypt *without* holding
         // the SQLite lock: the clipboard monitor needs that lock every 250 ms, and a
@@ -547,7 +620,7 @@ impl Database {
                 Err(_) => continue,
             };
             if let Some(q) = &search {
-                if !content.to_lowercase().contains(q.as_str()) {
+                if !normalize_for_search(&content).contains(q.as_str()) {
                     continue;
                 }
             }
@@ -676,13 +749,15 @@ pub fn sanitize_settings(mut s: AppSettings) -> AppSettings {
     s.max_history = s.max_history.clamp(50, 20_000);
     s.auto_burn_seconds = s.auto_burn_seconds.clamp(5, 3_600);
     s.auto_delete_days = s.auto_delete_days.clamp(0, 3_650);
+    // A Persian keyboard types "،", which used to glue two names into one entry.
     s.excluded_apps = s
         .excluded_apps
-        .into_iter()
+        .iter()
+        .flat_map(|a| a.split([',', '،', ';', '؛', '\n']))
         .map(|a| a.trim().to_string())
         .filter(|a| !a.is_empty())
         .collect();
-    if s.shortcut.trim().is_empty() {
+    if !rules::is_safe_shortcut(&s.shortcut) {
         s.shortcut = "Alt+V".to_string();
     }
     s
@@ -764,15 +839,58 @@ mod tests {
     }
 
     #[test]
-    fn transform_to_existing_text_reports_duplicate() {
+    fn transforming_keeps_the_original_and_reports_duplicates() {
         let db = test_db();
         db.upsert_item("a", &ContentCategory::Text, None, None, 100).unwrap();
         db.upsert_item("b", &ContentCategory::Text, None, None, 100).unwrap();
-        let id_a = db.get_items(10, Some("a"), None).unwrap()[0].id;
-        let err = db
-            .update_item_in_place(id_a, "b", &ContentCategory::Text, None)
-            .unwrap_err();
-        assert_eq!(err, "DUPLICATE");
+        let a = db.get_items(10, Some("a"), None).unwrap().remove(0);
+        db.toggle_pin(a.id).unwrap();
+        let a = db.get_item_by_id(a.id).unwrap();
+
+        let (new, dup) = db.add_transformed(&a, "A-HASH", &ContentCategory::Text, None).unwrap();
+        assert!(!dup && new.id != a.id);
+        assert_eq!(db.get_item_by_id(a.id).unwrap().content, "a");
+
+        let (_, dup) = db.add_transformed(&a, "b", &ContentCategory::Text, None).unwrap();
+        assert!(dup);
+        assert_eq!(db.get_items(10, None, None).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_converted_secret_still_expires() {
+        let db = test_db();
+        let soon = Utc::now().timestamp() + 30;
+        db.upsert_item("۴۸۲۹۱۵", &ContentCategory::SensitiveOtp, None, Some(soon), 100).unwrap();
+        let otp = db.get_items(10, None, None).unwrap().remove(0);
+        let (new, _) = db.add_transformed(&otp, "NDgyOTE1", &ContentCategory::Text, None).unwrap();
+        assert_eq!(new.expires_at, Some(soon));
+    }
+
+    #[test]
+    fn clear_history_keeps_pinned_items() {
+        let db = test_db();
+        db.upsert_item("keep", &ContentCategory::Text, None, None, 100).unwrap();
+        let id = db.get_items(10, None, None).unwrap()[0].id;
+        db.toggle_pin(id).unwrap();
+        db.upsert_item("drop", &ContentCategory::Text, None, None, 100).unwrap();
+        db.clear_unpinned().unwrap();
+        let left = db.get_items(10, None, None).unwrap();
+        assert_eq!((left.len(), left[0].content.as_str()), (1, "keep"));
+    }
+
+    #[test]
+    fn upgrade_from_v2_repairs_false_bank_cards_only() {
+        let db = test_db();
+        let meta = r#"{"raw_card":"2026122344000003"}"#;
+        db.upsert_item("date 20261223 ref 44000003", &ContentCategory::BankCard, Some(meta), None, 100).unwrap();
+        db.upsert_item("6037991234567893", &ContentCategory::BankCard, Some(meta), None, 100).unwrap();
+        db.conn.lock().unwrap().execute_batch("PRAGMA user_version = 2;").unwrap();
+
+        assert!(!db.migrate().unwrap(), "a v2 database must keep auto_delete_days");
+        assert_eq!(db.get_items(10, None, Some("bank_card")).unwrap().len(), 1);
+        let text = db.get_items(10, None, Some("text")).unwrap();
+        assert_eq!(text[0].content, "date 20261223 ref 44000003");
+        assert!(text[0].metadata.is_none());
     }
 
     #[test]

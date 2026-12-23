@@ -2,9 +2,18 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: ["**"] # every branch; tags are handled by release.yml
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+# This workflow only reads the repository. It must never see the signing secrets.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   check:
@@ -39,12 +48,19 @@ jobs:
           cargo clippy --all-targets --locked
           cargo test --locked
 
-  # The release workflow runs `tauri build` for both architectures, so a bundle
-  # (including the NSIS installer hooks) must be proven to build before a tag is
-  # pushed. `--no-bundle` keeps it fast; the installers themselves are produced by
-  # the release workflow. The updater artifacts are disabled here because this job
-  # has no signing key.
-  bundle:
+  # Test installers for every push, downloadable from the run page under
+  # "Artifacts". They are unsigned and are NOT a release: no tag, no latest.json,
+  # nothing reaches users. Publishing stays in release.yml.
+  installer:
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            arch: x64
+          - target: i686-pc-windows-msvc
+            arch: x86
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -57,6 +73,8 @@ jobs:
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
 
       - name: Rust Cache
         uses: swatinem/rust-cache@v2
@@ -66,5 +84,15 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Build application (no installers)
-        run: npx tauri build --no-bundle
+      # Updater artifacts need the signing key, which this workflow does not get.
+      - name: Build installer (${{ matrix.arch }})
+        shell: bash
+        run: npx tauri build --target ${{ matrix.target }} --config '{"bundle":{"createUpdaterArtifacts":false}}' -- --locked
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZeroClip-test-${{ matrix.arch }}-${{ github.sha }}
+          path: src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error
+          retention-days: 7

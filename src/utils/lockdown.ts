@@ -65,7 +65,14 @@ export function shortcutFromEvent(e: KeyboardEvent): string | null {
   if (e.altKey) parts.push("Alt");
   if (e.shiftKey) parts.push("Shift");
   if (e.metaKey) parts.push("Super");
-  if (parts.length === 0) return null;
+  // Never take over typing or editing keys system-wide (Shift+V, Ctrl+V, Alt+F4).
+  // Mirrors `rules::is_safe_shortcut`, which is what the backend enforces.
+  const altF4 = key === "F4" && parts.join("+") === "Alt";
+  const safe =
+    e.altKey || e.metaKey
+      ? !altF4
+      : e.ctrlKey && (e.shiftKey || /^F\d+$/.test(key) || key === "Space");
+  if (!safe) return null;
   parts.push(key);
   return parts.join("+");
 }

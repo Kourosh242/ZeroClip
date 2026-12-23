@@ -1,4 +1,3 @@
-import { useState } from "react";
 import { Search, Ghost, Settings, Flame, Languages, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useClipStore } from "../store/useClipStore";
@@ -11,37 +10,15 @@ export function SpotlightHeader() {
     incognito,
     toggleIncognito,
     setSettingsOpen,
-    panicWipe,
+    setConfirmDialog,
     settings,
     saveSettings,
     hideWindow,
-    showToast,
   } = useClipStore();
-
-  const [confirmPanic, setConfirmPanic] = useState(false);
 
   const toggleLanguage = () => {
     const nextLang = settings.language === "fa" ? "en" : "fa";
     saveSettings({ ...settings, language: nextLang });
-  };
-
-  const handleConfirmPanic = async () => {
-    setConfirmPanic(false);
-    try {
-      await panicWipe();
-      showToast(
-        settings.language === "fa"
-          ? "تمام تاریخچه پاکسازی شد! 🔥"
-          : "All history wiped! 🔥"
-      );
-    } catch (err) {
-      // Never claim the history was wiped when the backend refused/failed.
-      showToast(
-        settings.language === "fa"
-          ? `پاکسازی انجام نشد: ${String(err)}`
-          : `Wipe failed: ${String(err)}`
-      );
-    }
   };
 
   return (
@@ -103,7 +80,7 @@ export function SpotlightHeader() {
             onClick={(e) => {
               e.preventDefault();
               e.stopPropagation();
-              setConfirmPanic(true);
+              setConfirmDialog("panic");
             }}
             title={t("panicWipe")}
             className="rounded-lg p-1.5 text-zinc-500 dark:text-zinc-400 hover:bg-rose-500/20 hover:text-rose-500 dark:hover:text-rose-400 transition-colors"
@@ -152,44 +129,6 @@ export function SpotlightHeader() {
           </div>
         </div>
       </div>
-
-      {/* In-App Confirmation Modal for Panic Wipe (No native window.confirm) */}
-      {confirmPanic && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 dark:bg-black/60 backdrop-blur-sm p-4"
-          onClick={(e) => {
-            e.stopPropagation();
-            setConfirmPanic(false);
-          }}
-        >
-          <div
-            className="w-full max-w-sm rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#09090B] p-4 shadow-2xl text-zinc-900 dark:text-zinc-100"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center gap-2 text-rose-500 font-semibold text-sm mb-2">
-              <Flame className="h-4 w-4" />
-              <span>{t("panicWipe")}</span>
-            </div>
-            <p className="text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed mb-4">
-              {t("panicConfirm")}
-            </p>
-            <div className="flex justify-end gap-2">
-              <button
-                onClick={() => setConfirmPanic(false)}
-                className="rounded-lg px-3 py-1.5 text-xs text-zinc-500 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800"
-              >
-                {t("settingsModal.close")}
-              </button>
-              <button
-                onClick={handleConfirmPanic}
-                className="rounded-lg bg-rose-500 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-600"
-              >
-                {t("panicWipe")}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </>
   );
 }
