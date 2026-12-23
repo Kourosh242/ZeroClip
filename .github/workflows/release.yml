@@ -265,7 +265,7 @@ jobs:
                               blob = base64.b64decode(cand)
                           except Exception:
                               continue
-                          if blob[:2] == b"Ed":
+                          if blob[:2] in (b"Ed", b"ED"):
                               sig_blob = blob
                               break
                       if sig_blob is None:
