@@ -4,6 +4,12 @@
 
 > 47 unit tests. Anything that needs a real desktop (tray, focus, pasting, Windows
 > clipboard history) is covered by §14 of [`docs/TESTING.md`](./docs/TESTING.md).
+>
+> Re-published on 2026-12-23 after the first publish: its `latest.json` download
+> URLs pointed at `api.github.com` asset endpoints (a `tauri-action` v1 change)
+> instead of the public download URLs. The release workflow now pins
+> `tauri-action` v0.6.2 and verifies the feed URLs and signature key ids; there
+> are no app-code changes between the two publishes.
 
 ### Fixed
 - Text containing 16 digits that pass Luhn was stored as a bank card and pasting it
