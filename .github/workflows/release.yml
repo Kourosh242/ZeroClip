@@ -1,16 +1,92 @@
 name: Release ZeroClip
 
+# Publishing happens ONLY from a v* tag push. There is deliberately no
+# workflow_dispatch trigger: dispatching from a branch would publish an
+# untagged, unreviewed build straight into every user's updater feed.
 on:
   push:
     tags:
       - "v*"
-  workflow_dispatch:
 
+# Least privilege by default. Only publish-tauri may write releases.
 permissions:
-  contents: write
+  contents: read
+
+# Two runs for the same tag must never race on the shared latest.json.
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
 
 jobs:
+  # The tag and every version file in the tree must agree before anything
+  # is built or published. A mismatch fails here, in seconds.
+  verify-tag:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Tag must match package.json, Cargo.toml and tauri.conf.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          case "$GITHUB_REF_NAME" in
+            v*) TAG_VERSION="${GITHUB_REF_NAME#v}" ;;
+            *) fail "Ref $GITHUB_REF_NAME is not a v* tag; refusing to publish." ;;
+          esac
+          PKG_VERSION=$(node -p 'require("./package.json").version')
+          TAURI_VERSION=$(node -p 'require("./src-tauri/tauri.conf.json").version')
+          CARGO_VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("src-tauri/Cargo.toml", "rb"))["package"]["version"])')
+          echo "tag=$TAG_VERSION package.json=$PKG_VERSION Cargo.toml=$CARGO_VERSION tauri.conf.json=$TAURI_VERSION"
+          [ "$TAG_VERSION" = "$PKG_VERSION" ] || fail "Tag v$TAG_VERSION != package.json version $PKG_VERSION. Bump the version files or fix the tag."
+          [ "$TAG_VERSION" = "$CARGO_VERSION" ] || fail "Tag v$TAG_VERSION != Cargo.toml version $CARGO_VERSION. Bump the version files or fix the tag."
+          [ "$TAG_VERSION" = "$TAURI_VERSION" ] || fail "Tag v$TAG_VERSION != tauri.conf.json version $TAURI_VERSION. Bump the version files or fix the tag."
+          echo "Tag and all version files agree on $TAG_VERSION."
+
+  # Publishing depends on the same gate as CI: frontend build, cargo check,
+  # clippy and the unit tests must pass on this exact commit first.
+  check:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cache
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Cargo check, clippy & tests
+        working-directory: src-tauri
+        run: |
+          cargo check --all-targets --locked
+          cargo clippy --all-targets --locked
+          cargo test --locked
+
   publish-tauri:
+    needs: [verify-tag, check]
+    # Defense in depth on top of the tag-only trigger above.
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       # One architecture at a time: both jobs merge their platform into the same
@@ -26,7 +102,20 @@ jobs:
     runs-on: windows-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+
+      # Dependencies first, from the lockfile. The signing probe below runs
+      # the CLI that package-lock.json pinned (`npx --no-install`), never a
+      # freshly downloaded `npx --yes @tauri-apps/cli@2` with the signing
+      # key in its environment.
+      - name: Install frontend dependencies
+        run: npm ci
 
       - name: Check signing secrets are configured and match
         shell: bash
@@ -41,17 +130,11 @@ jobs:
           # seconds instead of after a 10 minute build. Nothing is printed but
           # the reason; the key never reaches the build log.
           printf 'zeroclip signing secret check\n' > "$RUNNER_TEMP/probe.bin"
-          if ! npx --yes @tauri-apps/cli@2 signer sign "$RUNNER_TEMP/probe.bin" >/dev/null 2>"$RUNNER_TEMP/sign.err"; then
+          if ! npx --no-install tauri signer sign "$RUNNER_TEMP/probe.bin" >/dev/null 2>"$RUNNER_TEMP/sign.err"; then
             REASON=$(grep -iE 'wrong password|unable to find|failed to decode|error' "$RUNNER_TEMP/sign.err" | head -n 2 | tr '\n' ' ')
             fail "Signing secrets are unusable: ${REASON:-see the signer output}. Re-paste both secrets (whole key, and the password with its trailing '=')."
           fi
           echo "Signing key and password match."
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: npm
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -59,12 +142,9 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Rust Cache
-        uses: swatinem/rust-cache@v2
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri
-
-      - name: Install frontend dependencies
-        run: npm ci
 
       # `tauri build` runs `npm run build` itself (beforeBuildCommand).
 
@@ -93,7 +173,7 @@ jobs:
           fi
 
       - name: Build, sign & publish (${{ matrix.arch }})
-        uses: tauri-apps/tauri-action@v0
+        uses: tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # v1.0.1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -104,41 +184,79 @@ jobs:
           releaseBody: ${{ steps.notes.outputs.body }}
           releaseDraft: false
           prerelease: false
-          includeUpdaterJson: true
+          uploadUpdaterJson: true
           updaterJsonPreferNsis: true
           args: --target ${{ matrix.target }}
 
   verify-update-feed:
     needs: publish-tauri
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: latest.json must contain both architectures with signatures
+      - name: latest.json must contain both architectures, signed by our key, at working v* URLs
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          TAG="v$(node -p 'require("./package.json").version')"
+          TAG="$GITHUB_REF_NAME"
+          TAG_VERSION="${TAG#v}"
           echo "checking $TAG"
           gh release download "$TAG" --repo "$REPO" --pattern latest.json --dir feed
-          cat > check_feed.py <<'PYEOF'
-          import json, sys
+          cat > check_feed.py <<PYEOF
+          import base64, json, sys, urllib.request
+
+          expected_version = "$TAG_VERSION"
           feed = json.load(open("feed/latest.json"))
-          platforms = feed.get("platforms", {})
+          conf = json.load(open("src-tauri/tauri.conf.json"))
+          pubkey_raw = base64.b64decode(conf["plugins"]["updater"]["pubkey"])
+          pubkey_blob = base64.b64decode(pubkey_raw.splitlines()[1])
+          # minisign public key blob: "Ed" || key_id (8 bytes) || key (32 bytes)
+          expected_key_id = pubkey_blob[2:10]
           print("version:", feed.get("version"))
+          print("expected version:", expected_version)
+          print("pubkey key_id:", expected_key_id.hex())
+          problems = []
+          if feed.get("version") != expected_version:
+              problems.append(f"latest.json version {feed.get('version')!r} != tag version {expected_version!r}")
+          platforms = feed.get("platforms", {})
           print("platforms in feed:", sorted(platforms))
           for name in ("windows-x86_64", "windows-i686"):
               entry = platforms.get(name) or {}
               sig = entry.get("signature") or ""
               url = entry.get("url") or ""
               print(f"{name}: signature={len(sig)} chars, url={url}")
-          missing = [p for p in ("windows-x86_64", "windows-i686")
-                     if not (platforms.get(p) or {}).get("signature")]
-          if missing:
-              print("::error::latest.json is missing signed entries for: " + ", ".join(missing))
+              if not sig:
+                  problems.append(f"{name}: missing signature")
+              else:
+                  # minisign signature blob: "Ed25519" || key_id (8 bytes) || signature (64 bytes)
+                  try:
+                      sig_blob = base64.b64decode(sig)
+                      if sig_blob[7:15] != expected_key_id:
+                          problems.append(f"{name}: signature key_id {sig_blob[7:15].hex()} != pubkey key_id {expected_key_id.hex()}")
+                  except Exception as exc:
+                      problems.append(f"{name}: signature does not decode: {exc}")
+              if not url:
+                  problems.append(f"{name}: missing url")
+              elif f"/download/v{expected_version}/" not in url:
+                  problems.append(f"{name}: url is not a v{expected_version} release asset: {url}")
+              else:
+                  try:
+                      req = urllib.request.Request(url, method="HEAD")
+                      with urllib.request.urlopen(req, timeout=30) as resp:
+                          print(f"{name}: url status {resp.status}")
+                          if resp.status != 200:
+                              problems.append(f"{name}: url returned HTTP {resp.status}")
+                  except Exception as exc:
+                      problems.append(f"{name}: url HEAD failed: {exc}")
+          if problems:
+              for p in problems:
+                  print("::error::" + p)
               sys.exit(1)
+          print("latest.json OK: both architectures present, signed by the tauri.conf.json pubkey, URLs live.")
           PYEOF
           python3 check_feed.py
