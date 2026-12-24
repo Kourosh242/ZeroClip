@@ -1,6 +1,6 @@
 [package]
 name = "zeroclip"
-version = "1.6.0"
+version = "1.7.0"
 description = "Ultra-fast, zero-bloat, AES-256 encrypted Clipboard Manager for Windows 10/11"
 authors = ["Kourosh242"]
 edition = "2021"
@@ -17,7 +17,7 @@ default = ["webview-suspend"]
 # (verify with `cargo tree -i webview2-com@0.39.1`), so the COM types are the same
 # types. When Dependabot bumps tauri, bump these two together.
 # Build with `--no-default-features` to disable it without touching the rest of the app.
-webview-suspend = ["dep:webview2-com", "dep:windows"]
+webview-suspend = ["dep:webview2-com"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -56,7 +56,8 @@ windows-sys = { version = "0.59", features = [
   "Win32_System_Diagnostics_ToolHelp"
 ] }
 webview2-com = { version = "=0.39.1", optional = true }
-windows = { version = "=0.62.2", optional = true }
+# Always needed: `winclip::clear_history` (WinRT). Same version as tauri/wry.
+windows = { version = "=0.62.2", features = ["ApplicationModel_DataTransfer"] }
 
 [profile.release]
 panic = "abort"

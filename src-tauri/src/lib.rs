@@ -47,6 +47,23 @@ pub struct AppState {
     pub paste_target: Arc<AtomicIsize>,
 }
 
+/// Tray menu entries, kept so their labels can follow the language setting.
+struct TrayItems {
+    show: MenuItem<tauri::Wry>,
+    incognito: MenuItem<tauri::Wry>,
+    clear: MenuItem<tauri::Wry>,
+    quit: MenuItem<tauri::Wry>,
+}
+
+/// Labels for: show, ghost mode, clear history, quit.
+fn tray_labels(language: &str) -> [&'static str; 4] {
+    if language == "fa" {
+        ["نمایش ZeroClip", "تغییر حالت روح", "پاک‌کردن تاریخچه", "خروج از ZeroClip"]
+    } else {
+        ["Show ZeroClip", "Toggle Ghost Mode", "Clear History", "Quit ZeroClip"]
+    }
+}
+
 // ------------------------------------------------------------------ platform shims
 
 #[cfg(windows)]
@@ -329,7 +346,8 @@ fn write_item_to_clipboard(
 
 // ------------------------------------------------------------------ commands
 
-#[tauri::command]
+// `(async)`: decrypting a large history must not freeze the UI thread.
+#[tauri::command(async)]
 fn get_items(
     state: State<'_, AppState>,
     limit: Option<usize>,
@@ -354,29 +372,35 @@ fn delete_item(state: State<'_, AppState>, id: i64) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn clear_all(state: State<'_, AppState>) -> Result<(), String> {
-    state.db.clear_all()
-}
-
-#[tauri::command]
 fn clear_unpinned(state: State<'_, AppState>) -> Result<(), String> {
     state.db.clear_unpinned()
 }
 
+/// Removes every unpinned item, the system clipboard and the Win+V history.
+/// Pinned items are kept.
 #[tauri::command]
 fn panic_wipe(state: State<'_, AppState>) -> Result<(), String> {
-    state.db.clear_all()?;
+    state.db.clear_unpinned()?;
+    let backup = state.db.remove_backup();
     if let Ok(mut cb) = Clipboard::new() {
         let _ = cb.clear();
     }
+    #[cfg(windows)]
+    winclip::clear_history();
     state.skip_seq.store(clipboard_seq(), Ordering::Relaxed);
     trim_memory_soon();
-    Ok(())
+    backup
+}
+
+/// True when the stored history cannot be decrypted with the current key.
+#[tauri::command]
+fn get_history_unreadable(state: State<'_, AppState>) -> bool {
+    state.db.history_unreadable()
 }
 
 /// Pastes by id: Rust reads and decrypts the item itself, so full-size data never
 /// travels through the WebView. `variant` selects "raw_card" / "formatted_card" for banks.
-#[tauri::command]
+#[tauri::command(async)]
 fn paste_item_by_id(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -390,30 +414,35 @@ fn paste_item_by_id(
     state.db.touch(id);
     let target = state.paste_target.load(Ordering::Relaxed);
 
-    // Order matters: Windows only lets the *current* foreground process hand focus
-    // away (SetForegroundWindow rules), so focus is handed back BEFORE ZeroClip is
-    // hidden - but without blocking the UI thread while waiting for it.
-    let auto = auto_paste.unwrap_or(true) && target != 0;
-    if auto {
-        hand_focus_back(target);
-    }
-    hide_main_window(&app);
+    // Reading, decoding and writing the clipboard happened on a worker thread;
+    // focus and window changes go back to the UI thread.
+    let ui = app.clone();
+    app.run_on_main_thread(move || {
+        // Order matters: Windows only lets the *current* foreground process hand
+        // focus away (SetForegroundWindow rules), so focus is handed back BEFORE
+        // ZeroClip is hidden - but without blocking the UI thread while waiting.
+        let auto = auto_paste.unwrap_or(true) && target != 0;
+        if auto {
+            hand_focus_back(target);
+        }
+        hide_main_window(&ui);
 
-    if auto {
-        // Ctrl+V is sent only once the target really owns the foreground. If it
-        // never does, the item stays on the clipboard and nothing is typed into
-        // some other window.
-        std::thread::spawn(move || {
-            if restore_focus_and_wait(target, 500) {
-                simulate_ctrl_v();
-            }
-        });
-    }
-    Ok(())
+        if auto {
+            // Ctrl+V is sent only once the target really owns the foreground. If
+            // it never does, the item stays on the clipboard and nothing is typed
+            // into some other window.
+            std::thread::spawn(move || {
+                if restore_focus_and_wait(target, 500) {
+                    simulate_ctrl_v();
+                }
+            });
+        }
+    })
+    .map_err(|e| format!("Cannot return to the previous window: {e}"))
 }
 
 /// Saves the full-resolution image of an item as PNG in Pictures\ZeroClip.
-#[tauri::command]
+#[tauri::command(async)]
 fn save_image_by_id(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -455,8 +484,19 @@ fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
 }
 
 #[tauri::command]
-fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> Result<(), String> {
-    state.db.save_settings(&settings)
+fn save_settings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    settings: AppSettings,
+) -> Result<(), String> {
+    state.db.save_settings(&settings)?;
+    if let Some(tray) = app.try_state::<TrayItems>() {
+        let items = [&tray.show, &tray.incognito, &tray.clear, &tray.quit];
+        for (item, label) in items.into_iter().zip(tray_labels(&settings.language)) {
+            let _ = item.set_text(label);
+        }
+    }
+    Ok(())
 }
 
 /// Registers `new_shortcut` first and only then releases `old_shortcut`, so a failed
@@ -535,7 +575,7 @@ pub struct TransformResult {
     duplicate: bool,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn transform_clipboard_item(
     id: i64,
     action: String,
@@ -638,19 +678,21 @@ pub fn run() {
             }
             trim_memory_soon();
 
-            // Build System Tray. The window itself follows `settings.language`, so the
-            // tray menu does too - it used to stay English on a Persian install.
-            let fa = settings.language == "fa";
-            let (t_show, t_ghost, t_clear, t_quit) = if fa {
-                ("نمایش ZeroClip", "تغییر حالت روح", "پاک‌کردن تاریخچه", "خروج از ZeroClip")
-            } else {
-                ("Show ZeroClip", "Toggle Ghost Mode", "Clear History", "Quit ZeroClip")
-            };
+            // Build System Tray. The window follows `settings.language`, so the
+            // tray menu does too (and `save_settings` relabels it on change).
+            let [t_show, t_ghost, t_clear, t_quit] = tray_labels(&settings.language);
             let show_i = MenuItem::with_id(app, "show", t_show, true, None::<&str>)?;
             let incognito_i = MenuItem::with_id(app, "incognito", t_ghost, true, None::<&str>)?;
             let clear_i = MenuItem::with_id(app, "clear", t_clear, true, None::<&str>)?;
             let quit_i = MenuItem::with_id(app, "quit", t_quit, true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_i, &incognito_i, &clear_i, &quit_i])?;
+
+            app.manage(TrayItems {
+                show: show_i.clone(),
+                incognito: incognito_i.clone(),
+                clear: clear_i.clone(),
+                quit: quit_i.clone(),
+            });
 
             let incog_tray = Arc::clone(&incognito);
 
@@ -732,9 +774,9 @@ pub fn run() {
             get_items,
             toggle_pin,
             delete_item,
-            clear_all,
             clear_unpinned,
             panic_wipe,
+            get_history_unreadable,
             paste_item_by_id,
             save_image_by_id,
             hide_window,

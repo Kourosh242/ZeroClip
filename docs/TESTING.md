@@ -1,4 +1,4 @@
-# ZeroClip v1.6.0 — Manual Windows test checklist
+# ZeroClip v1.7.0 — Manual Windows test checklist
 
 **Who this is for:** the maintainer, on a real Windows 10/11 machine.
 **Why:** CI on GitHub only proves that the code *compiles*, that the unit tests pass and
@@ -8,9 +8,9 @@ is manual. Do not mark the release "tested" until you have walked through it.
 
 Record the result of each item as `PASS` / `FAIL` / `N/A` and keep this file updated.
 
-- Build under test: `ZeroClip_1.6.0_x64-setup.exe` (and `_x86` if you have a 32-bit VM).
+- Build under test: `ZeroClip_1.7.0_x64-setup.exe` (and `_x86` if you have a 32-bit VM).
 - Suggested hardware: one normal machine **and**, if possible, a copy of the real
-  1.5.0 profile (see §14.10) before installing 1.6.0 over it.
+  1.5.0 profile (see §14.10) before installing 1.7.0 over it.
 
 ---
 
@@ -18,7 +18,7 @@ Record the result of each item as `PASS` / `FAIL` / `N/A` and keep this file upd
 
 | # | Steps | Expected |
 | :-- | :-- | :-- |
-| 1.1 | Install 1.6.0, start it, press `Alt+V`, copy something, close with `✕`. | Window shows, item appears. |
+| 1.1 | Install 1.7.0, start it, press `Alt+V`, copy something, close with `✕`. | Window shows, item appears. |
 | 1.2 | Quit from the tray ("Quit ZeroClip"), start again, press `Alt+V`. | History is still there (same master key). |
 | 1.3 | Repeat quit/start 5×. | Never a blank/white window. |
 | 1.4 | Show → `Esc` → show → `Esc` … 20×. | Window renders every time; no webview "white flash" and no dead window. |
@@ -101,7 +101,7 @@ layout active in Windows.
 | 7.5 | Arrow up/down through 60+ items. | Selected card scrolls into view; more pages load when scrolling. |
 | 7.6 | `✕`, tray icon click, tray menu (Show / Ghost / Clear history / Quit). | Each does what it says; there is no Minimize button in the header. |
 | 7.7 | Settings → change theme dark/light, language fa/en, save, restart. | Both persist; direction RTL/LTR correct; all texts translated. |
-| 7.8 | Panic Wipe (🔥) → in-app confirmation. | No native `confirm()` dialog; history and system clipboard are cleared. |
+| 7.8 | Panic Wipe (🔥) → in-app confirmation. | No native `confirm()` dialog; unpinned history and system clipboard are cleared; pinned items stay. |
 
 ## 8. Upgrade from a real v1.3.0 profile (data migration)
 
@@ -215,3 +215,17 @@ When everything is checked, fill in the memory table, add the demo GIF
 | 14.8 | Paste an OTP and a card from ZeroClip, open `Win+V`. | ZeroClip's writes are not listed. |
 | 14.9 | Copy more than 2 MB of text. | Not recorded; the app stays responsive. |
 | 14.10 | Upgrade a real 1.5.0 profile that has a message wrongly shown as a bank card. | The item is Text again; auto-delete-days is unchanged. |
+
+## 15. v1.7.0 fixes
+
+| # | Steps | Expected |
+| :-- | :-- | :-- |
+| 15.1 | Pin an item, copy two others, press 🔥 and confirm. Open `Win+V`. | Only the pinned item remains; unpinned `Win+V` entries are gone. |
+| 15.2 | Press `Delete` on a pinned item, cancel; then confirm. | Kept, then deleted. |
+| 15.3 | Pin an OTP, wait 90 s, unpin it, wait 90 s. | Present while pinned; burns after unpinning. |
+| 15.4 | `Tab`, then `↓`, `Enter`. Copy something in another app while the menu is open. | The action applies to the item the menu was opened for. |
+| 15.5 | Paste text, image and files into Notepad, Paint and Explorer (also `Shift+Enter`). | Same behaviour as 1.6.0. |
+| 15.6 | Switch language, right-click the tray icon. | Menu labels use the new language. |
+| 15.7 | Test profile only: remove the `com.kourosh242.zeroclip` credential, restart. | Warning banner; `zeroclip.db.unreadable.bak` exists; 🔥 removes it. |
+| 15.8 | Search and save a large image with 5000 items in history. | The window stays responsive. |
+| 15.9 | Push the release tag and watch Actions. | Pre-release until `verify-update-feed` passes, then Latest. |

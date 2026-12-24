@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useEffect, useRef } from "react";
 import { X, Wand2, Code2, CreditCard } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { BankInfo, ClipboardItem } from "../types";
@@ -23,14 +23,44 @@ export function QuickActionsMenu({ item, onClose }: Props) {
     } catch {}
   }
 
+  const listRef = useRef<HTMLDivElement>(null);
+  const busy = useRef(false);
+
+  // Focus moves into the menu (so typing cannot change the list behind it) and
+  // goes back to the search box when the menu closes.
+  useEffect(() => {
+    listRef.current?.querySelector("button")?.focus();
+    return () => document.getElementById("zeroclip-search-input")?.focus();
+  }, []);
+
+  const handleMenuKeys = (e: React.KeyboardEvent) => {
+    const step =
+      e.key === "ArrowDown" || (e.key === "Tab" && !e.shiftKey)
+        ? 1
+        : e.key === "ArrowUp" || (e.key === "Tab" && e.shiftKey)
+          ? -1
+          : 0;
+    if (!step) return;
+    e.preventDefault();
+    const buttons = Array.from(listRef.current?.querySelectorAll("button") ?? []);
+    if (!buttons.length) return;
+    const current = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    const next = current < 0 ? 0 : (current + step + buttons.length) % buttons.length;
+    buttons[next].focus();
+  };
+
   const runTransform = async (e: React.MouseEvent, action: string) => {
     e.preventDefault();
     e.stopPropagation();
+    if (busy.current) return;
+    busy.current = true;
     try {
       await transformItem(item.id, action);
       onClose();
     } catch (err) {
       showToast(`${t("toast.error")} ${typeof err === "string" ? err : String(err)}`);
+    } finally {
+      busy.current = false;
     }
   };
 
@@ -45,6 +75,7 @@ export function QuickActionsMenu({ item, onClose }: Props) {
       <div
         className="w-full max-w-md rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#09090B] p-4 shadow-2xl text-zinc-900 dark:text-zinc-100"
         onClick={(e) => e.stopPropagation()}
+        onKeyDown={handleMenuKeys}
       >
         <div className="mb-3 flex items-center justify-between border-b border-zinc-200 dark:border-zinc-800 pb-2">
           <div className="flex items-center gap-2 text-sm font-semibold text-emerald-600 dark:text-emerald-400">
@@ -62,7 +93,10 @@ export function QuickActionsMenu({ item, onClose }: Props) {
           </button>
         </div>
 
-        <div className="max-h-80 space-y-1.5 overflow-y-auto pr-1">
+        <div
+          ref={listRef}
+          className="max-h-80 space-y-1.5 overflow-y-auto pr-1 [&_button:focus]:bg-emerald-500/15 [&_button:focus]:outline-none"
+        >
           {bankInfo && (
             <>
               <button

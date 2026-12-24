@@ -42,6 +42,36 @@ pub struct Database {
     conn: Mutex<Connection>,
     crypto: CryptoManager,
     settings: RwLock<AppSettings>,
+    /// The oldest rows cannot be decrypted with the current master key.
+    history_unreadable: bool,
+}
+
+/// Suffix of the copy taken when the history cannot be decrypted.
+const BACKUP_SUFFIX: &str = ".unreadable.bak";
+
+/// `updated_at` is stored in seconds. Two items used within the same second would
+/// tie (and the newer row id would win), so the stamp is kept strictly increasing.
+/// The 60 s window stops a wrong system clock from sticking forever.
+fn next_stamp(conn: &Connection) -> i64 {
+    let now = Utc::now().timestamp();
+    let newest: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(updated_at), 0) FROM clipboard_items",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if newest >= now && newest - now < 60 {
+        newest + 1
+    } else {
+        now
+    }
+}
+
+/// Moves the VACUUM result from the WAL into the database file, which then shrinks.
+fn vacuum(conn: &Connection) {
+    let _ = conn.execute_batch("VACUUM;");
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
 }
 
 pub fn truncate_preview(s: String) -> String {
@@ -78,11 +108,17 @@ impl Database {
         conn.execute_batch(SCHEMA)
             .map_err(|e| format!("Failed to initialize tables: {}", e))?;
 
-        let db = Self {
+        let mut db = Self {
             conn: Mutex::new(conn),
             crypto,
             settings: RwLock::new(AppSettings::default()),
+            history_unreadable: false,
         };
+        // Before any migration: an old schema drops rows it cannot decrypt.
+        db.history_unreadable = db.detect_unreadable_history();
+        if db.history_unreadable {
+            db.backup_unreadable_history();
+        }
         let migrated = db.migrate()?;
         let mut loaded = db.load_settings_from_db();
         if let Ok(mut w) = db.settings.write() {
@@ -95,6 +131,57 @@ impl Database {
             let _ = db.save_settings(&loaded);
         }
         Ok(db)
+    }
+
+    // --------------------------------------------------------------- lost key
+
+    /// True when there are rows and none of the oldest five can be decrypted,
+    /// which means the key in Credential Manager is not the one that wrote them.
+    fn detect_unreadable_history(&self) -> bool {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut stmt) =
+            conn.prepare("SELECT encrypted_content FROM clipboard_items ORDER BY id LIMIT 5")
+        else {
+            return false;
+        };
+        let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
+            return false;
+        };
+        let sample: Vec<String> = rows.filter_map(|r| r.ok()).collect();
+        !sample.is_empty() && sample.iter().all(|enc| self.crypto.decrypt(enc).is_err())
+    }
+
+    fn backup_path(conn: &Connection) -> Option<PathBuf> {
+        conn.path()
+            .filter(|p| !p.is_empty())
+            .map(|p| PathBuf::from(format!("{p}{BACKUP_SUFFIX}")))
+    }
+
+    /// Keeps a copy, so restoring the old key can still recover the history after
+    /// the unreadable rows have been pruned. Never overwrites an earlier copy.
+    fn backup_unreadable_history(&self) {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(path) = Self::backup_path(&conn) else {
+            return;
+        };
+        if path.exists() {
+            return;
+        }
+        let _ = conn.execute("VACUUM INTO ?1", params![path.to_string_lossy()]);
+    }
+
+    pub fn history_unreadable(&self) -> bool {
+        self.history_unreadable
+    }
+
+    /// Panic wipe must not leave a second copy of the history behind.
+    pub fn remove_backup(&self) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        match Self::backup_path(&conn) {
+            Some(path) if path.exists() => std::fs::remove_file(path)
+                .map_err(|e| format!("Cannot delete the history backup: {e}")),
+            _ => Ok(()),
+        }
     }
 
     // ---------------------------------------------------------------- hashing
@@ -334,13 +421,18 @@ impl Database {
         let enc_meta = self.enc_meta(metadata)?;
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
 
+        let stamp = next_stamp(&conn);
+        // The same text can arrive in another form (a copied file list, then its
+        // path as text): the latest form decides how it is pasted.
         conn.execute(
             "INSERT INTO clipboard_items (encrypted_content, content_hash, category, is_pinned, metadata, expires_at, created_at, updated_at)
-             VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?6)
+             VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7)
              ON CONFLICT(content_hash) DO UPDATE SET
+                 category = excluded.category,
+                 metadata = excluded.metadata,
                  updated_at = excluded.updated_at,
-                 expires_at = CASE WHEN is_pinned = 1 THEN NULL ELSE excluded.expires_at END",
-            params![encrypted, hash, category.as_str(), enc_meta, expires_at, now],
+                 expires_at = CASE WHEN is_pinned = 1 THEN expires_at ELSE excluded.expires_at END",
+            params![encrypted, hash, category.as_str(), enc_meta, expires_at, now, stamp],
         )
         .map_err(|e| format!("Upsert error: {}", e))?;
         Self::prune(&conn, max_history);
@@ -349,11 +441,11 @@ impl Database {
 
     /// If an item with this hash already exists, bump it to the top and return true.
     pub fn touch_hash(&self, hash: &str) -> bool {
-        let now = Utc::now().timestamp();
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let stamp = next_stamp(&conn);
         conn.execute(
             "UPDATE clipboard_items SET updated_at = ?1 WHERE content_hash = ?2",
-            params![now, hash],
+            params![stamp, hash],
         )
         .map(|n| n > 0)
         .unwrap_or(false)
@@ -373,11 +465,12 @@ impl Database {
         let blob = self.crypto.encrypt_bytes(png)?;
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
 
+        let stamp = next_stamp(&conn);
         conn.execute(
             "INSERT INTO clipboard_items (encrypted_content, content_hash, category, is_pinned, metadata, expires_at, created_at, updated_at)
-             VALUES (?1, ?2, 'image', 0, ?3, NULL, ?4, ?4)
+             VALUES (?1, ?2, 'image', 0, ?3, NULL, ?4, ?5)
              ON CONFLICT(content_hash) DO UPDATE SET updated_at = excluded.updated_at",
-            params![enc_thumb, hash, enc_meta, now],
+            params![enc_thumb, hash, enc_meta, now, stamp],
         )
         .map_err(|e| format!("Upsert error: {}", e))?;
         let id: i64 = conn
@@ -415,6 +508,12 @@ impl Database {
         let expires_at = if *category == ContentCategory::SensitiveOtp && settings.auto_burn_enabled
         {
             Some(Utc::now().timestamp() + settings.auto_burn_seconds)
+        } else if original.is_pinned {
+            // A pinned secret keeps its timer value only as a marker; the copy
+            // made from it gets a fresh timer instead of an already expired one.
+            original
+                .expires_at
+                .map(|_| Utc::now().timestamp() + settings.auto_burn_seconds)
         } else {
             original.expires_at
         };
@@ -438,32 +537,48 @@ impl Database {
     /// Moves an item that was just used to the top, so it is not pruned as "old".
     pub fn touch(&self, id: i64) {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let stamp = next_stamp(&conn);
         let _ = conn.execute(
             "UPDATE clipboard_items SET updated_at = ?1 WHERE id = ?2",
-            params![Utc::now().timestamp(), id],
+            params![stamp, id],
         );
     }
 
     pub fn toggle_pin(&self, id: i64) -> Result<bool, String> {
+        let settings = self.get_settings();
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        // A pinned item must never be auto-burned: pinning clears its expiry.
+        let (was_pinned, category, expires_at): (i64, String, Option<i64>) = conn
+            .query_row(
+                "SELECT is_pinned, category, expires_at FROM clipboard_items WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(|e| format!("Item not found: {e}"))?;
+
+        if was_pinned == 0 {
+            // `expires_at` stays: pinned rows are never purged, and the value
+            // records that this item must burn again once it is unpinned.
+            conn.execute(
+                "UPDATE clipboard_items SET is_pinned = 1 WHERE id = ?1",
+                params![id],
+            )
+            .map_err(sqle)?;
+            return Ok(true);
+        }
+
+        let is_secret =
+            expires_at.is_some() || category == ContentCategory::SensitiveOtp.as_str();
+        let new_expiry = (is_secret && settings.auto_burn_enabled)
+            .then(|| Utc::now().timestamp() + settings.auto_burn_seconds);
+        // Unpinning counts as a use, so the history limit and auto-delete do not
+        // remove the item at once because it was copied long ago.
+        let stamp = next_stamp(&conn);
         conn.execute(
-            "UPDATE clipboard_items SET
-                 expires_at = CASE WHEN is_pinned = 0 THEN NULL ELSE expires_at END,
-                 is_pinned = CASE WHEN is_pinned = 0 THEN 1 ELSE 0 END
-             WHERE id = ?1",
-            params![id],
+            "UPDATE clipboard_items SET is_pinned = 0, expires_at = ?1, updated_at = ?2 WHERE id = ?3",
+            params![new_expiry, stamp, id],
         )
         .map_err(sqle)?;
-
-        let pinned: i64 = conn
-            .query_row(
-                "SELECT is_pinned FROM clipboard_items WHERE id = ?1",
-                params![id],
-                |row| row.get(0),
-            )
-            .unwrap_or(0);
-        Ok(pinned != 0)
+        Ok(false)
     }
 
     pub fn delete_item(&self, id: i64) -> Result<(), String> {
@@ -492,20 +607,11 @@ impl Database {
             .unwrap_or(0);
         // ~1 MiB at the default page size; below that the win is not worth a rewrite.
         if freed > 256 && freed * 4 > total {
-            let _ = conn.execute_batch("VACUUM;");
+            vacuum(conn);
         }
     }
 
-    pub fn clear_all(&self) -> Result<(), String> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.execute_batch("DELETE FROM image_blobs; DELETE FROM clipboard_items;")
-            .map_err(sqle)?;
-        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-        let _ = conn.execute_batch("VACUUM;");
-        Ok(())
-    }
-
-    /// "Clear history": everything except pinned items.
+    /// "Clear history" and panic wipe: everything except pinned items.
     pub fn clear_unpinned(&self) -> Result<(), String> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute_batch(
@@ -513,8 +619,7 @@ impl Database {
              DELETE FROM clipboard_items WHERE is_pinned = 0;",
         )
         .map_err(sqle)?;
-        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-        let _ = conn.execute_batch("VACUUM;");
+        vacuum(&conn);
         Ok(())
     }
 
@@ -804,7 +909,7 @@ mod tests {
     }
 
     #[test]
-    fn pinned_items_survive_expiry_and_pinning_clears_it() {
+    fn pinned_items_survive_expiry() {
         let db = test_db();
         let past = Utc::now().timestamp() - 10;
         db.upsert_item("123456", &ContentCategory::SensitiveOtp, None, Some(past), 100)
@@ -929,6 +1034,60 @@ mod tests {
         assert_eq!(items.len(), 2, "pinned image + newest text item");
         assert!(items.iter().any(|i| i.id == keep.id && i.is_pinned));
         assert_eq!(db.get_image_png(keep.id).unwrap(), p.png);
+    }
+
+    #[test]
+    fn an_unpinned_secret_burns_again() {
+        let db = test_db();
+        let soon = Utc::now().timestamp() + 30;
+        db.upsert_item("482915", &ContentCategory::SensitiveOtp, None, Some(soon), 100).unwrap();
+        let id = db.get_items(10, None, None).unwrap()[0].id;
+        assert!(db.toggle_pin(id).unwrap());
+        assert!(!db.toggle_pin(id).unwrap());
+        assert!(db.get_item_by_id(id).unwrap().expires_at.is_some());
+    }
+
+    #[test]
+    fn an_old_item_survives_being_unpinned() {
+        let db = test_db();
+        db.upsert_item("old", &ContentCategory::Text, None, None, 100).unwrap();
+        let id = db.get_items(10, None, None).unwrap()[0].id;
+        db.toggle_pin(id).unwrap();
+        db.upsert_item("newer", &ContentCategory::Text, None, None, 100).unwrap();
+        db.toggle_pin(id).unwrap();
+        assert_eq!(db.get_items(10, None, None).unwrap()[0].id, id);
+    }
+
+    #[test]
+    fn copying_again_moves_to_top_and_takes_the_new_form() {
+        let db = test_db();
+        db.upsert_item("C:\\a.txt", &ContentCategory::Files, None, None, 100).unwrap();
+        db.upsert_item("b", &ContentCategory::Text, None, None, 100).unwrap();
+        db.upsert_item("C:\\a.txt", &ContentCategory::Text, None, None, 100).unwrap();
+        let top = db.get_items(10, None, None).unwrap().remove(0);
+        assert_eq!(top.content, "C:\\a.txt");
+        assert_eq!(top.category, ContentCategory::Text);
+    }
+
+    #[test]
+    fn a_lost_key_is_reported_and_backed_up() {
+        let dir = std::env::temp_dir().join(format!("zeroclip-lostkey-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("zeroclip.db");
+        let open = |key: u8| {
+            Database::with_parts(Connection::open(&file).unwrap(), CryptoManager::from_key([key; 32]))
+                .unwrap()
+        };
+        open(1).upsert_item("x", &ContentCategory::Text, None, None, 100).unwrap();
+        assert!(!open(1).history_unreadable());
+        let db = open(2);
+        assert!(db.history_unreadable());
+        let backup = dir.join(format!("zeroclip.db{BACKUP_SUFFIX}"));
+        assert!(backup.exists());
+        db.remove_backup().unwrap();
+        assert!(!backup.exists());
+        drop(db);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

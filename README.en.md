@@ -1,10 +1,10 @@
 <div align="center">
   <img src="./app-icon.svg" alt="ZeroClip Logo" width="110" height="110" />
-  <h1>⚡ ZeroClip (v1.6.0)</h1>
+  <h1>⚡ ZeroClip (v1.7.0)</h1>
   <p><strong>Ultra-fast, zero-bloat, AES-256 encrypted Clipboard Manager for Windows 10 & 11</strong></p>
 
   <p>
-    <img src="https://img.shields.io/badge/Version-1.6.0-10B981?style=flat-square" alt="Version" />
+    <img src="https://img.shields.io/badge/Version-1.7.0-10B981?style=flat-square" alt="Version" />
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20(x64%20%26%20x86)-06B6D4?style=flat-square" alt="Platform" />
     <img src="https://img.shields.io/badge/Built%20with-Rust%20%26%20Tauri%20v2-orange?style=flat-square" alt="Tauri" />
     <img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="License" />
@@ -18,7 +18,7 @@
 <!-- TODO: replace with a real screen recording: ./docs/demo.gif -->
 > 🎞️ **Demo GIF:** _placeholder – `docs/demo.gif` (Alt+V → search → Enter → paste an image)._
 
-> ✅ **v1.6.0:** CI compiles it on Windows, runs the unit tests and builds the app. Grab the x64 or x86 installer from [Releases](https://github.com/Kourosh242/ZeroClip/releases/latest) — each one is signed for in-app updates.
+> ✅ **v1.7.0:** CI compiles it on Windows, runs the unit tests and builds the app. Grab the x64 or x86 installer from [Releases](https://github.com/Kourosh242/ZeroClip/releases/latest) — each one is signed for in-app updates.
 
 ---
 
@@ -59,12 +59,12 @@ Want to check it yourself? Open **Task Manager → Details**, add the **Memory (
 - 💳 **Smart Iranian Bank Card & Sheba (IBAN) Detector:** Luhn validation, 24+ Iranian Bank BINs with brand badges, and gateway-ready raw digit copy on `Enter`.
 - 🇮🇷 **Persian Quick Fix Engine (`Tab`):** Convert digits (`۱۲۳` ↔ `123`), fix Arabic `ي`/`ك` & ZWNJ, and fix mistyped keyboard layouts (`sghl` ➔ `سلام`).
 - 👨‍💻 **Built-in DevTools:** JSON Prettify/Minify, JWT Decoder, Base64 Encode/Decode, and `SHA-256` / `MD5` hash generator.
-- 🛡️ **Privacy & Security:** Ghost Mode, OTP Auto-Burn (enforced by a timer), password-manager aware capture (see below), and Panic Wipe.
+- 🛡️ **Privacy & Security:** Ghost Mode, OTP Auto-Burn (enforced by a timer), password-manager aware capture (see below), and Panic Wipe (pinned items are kept).
 
 ## 📥 Download & Install
 Download the latest Windows installer (x64 & x86) from [Releases](https://github.com/Kourosh242/ZeroClip/releases/latest):
-- `ZeroClip_1.6.0_x64-setup.exe` (Windows 10/11 64-bit)
-- `ZeroClip_1.6.0_x86-setup.exe` (Windows 10/11 32-bit)
+- `ZeroClip_1.7.0_x64-setup.exe` (Windows 10/11 64-bit)
+- `ZeroClip_1.7.0_x86-setup.exe` (Windows 10/11 32-bit)
 
 **About the install folder:** setup is **per-user** (no Administrator rights) and defaults to `%LOCALAPPDATA%\ZeroClip`. On the folder page you can **type** any path (for example `D:\Apps\ZeroClip`), including another drive. The chosen path is saved and later updates install there. Folders such as `C:\Program Files` are not writable for a per-user install and cannot be selected. The Browse button is Windows' legacy folder picker, which has no address bar — typing the path is the reliable way to reach another drive.
 
@@ -106,18 +106,17 @@ npx tauri signer generate --ci -w ~/.zeroclip-secrets/zeroclip.key   # asks for 
    only checks that the key is non-empty).
 3. Back up `zeroclip.key` + its password **offline** (password manager / encrypted USB).
    Never commit them; `.gitignore` covers `.tauri/`, `.secrets/`, `.zeroclip-secrets/`, `*.key`.
-4. Tag a release (`git tag v1.6.0 && git push origin v1.6.0`). The workflow builds and
+4. Tag a release (`git tag v1.7.0 && git push origin v1.7.0`). The workflow builds and
    signs both architectures, publishes the installers + `.sig` files + `latest.json`, and
    `verify-update-feed` fails if either `windows-x86_64` or `windows-i686` has no signature.
+   The release stays a pre-release until that check passes, then it is promoted to latest.
 </details>
 
-## 🚀 What's New in v1.6.0
-- **Your text stays intact:** a card number inside a message no longer replaces the message, and ordinary text is no longer mistaken for a one-time code.
-- **Safer paste:** opening from the tray no longer pastes into an old window.
-- **Confirmed deletion:** tray "Clear history" asks first and keeps pinned items.
-- **Text actions create a new item** and leave the original alone; JSON formatting keeps numbers and key order.
-- **Persian-aware search:** `ي/ی`, `ك/ک`, Persian/Latin digits and ZWNJ all match.
-- **Limits:** text over 2 MB is not recorded; shortcuts such as `Ctrl+V` or `Shift+V` are refused.
+## 🚀 What's New in v1.7.0
+- **Pinned items are safe:** Panic Wipe keeps them, and deleting one asks first. The `Win+V` history is wiped too.
+- **Pin fixes:** an unpinned one-time code burns again, and an unpinned old item is not removed at once.
+- **Keyboard:** the Quick Actions menu is fully usable without a mouse.
+- **Reliability:** heavy work is off the UI thread; load errors and a lost encryption key are reported.
 
 See [CHANGELOG.md](./CHANGELOG.md) for the complete list.
 
@@ -131,7 +130,7 @@ See [CHANGELOG.md](./CHANGELOG.md) for the complete list.
 | `Tab` | Open Quick Actions menu |
 | `Ctrl + P` | Pin / Unpin item |
 | `Ctrl + F` | Focus search |
-| `Delete` | Delete item (when the search box is empty) |
+| `Delete` | Delete item (when the search box is empty; a pinned item asks first) |
 | `Esc` | Hide window |
 
 ## 🛠️ Build from Source

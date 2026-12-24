@@ -1,4 +1,11 @@
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+use base64::{
+    alphabet,
+    engine::{
+        general_purpose::STANDARD as BASE64, DecodePaddingMode, GeneralPurpose,
+        GeneralPurposeConfig,
+    },
+    Engine,
+};
 use md5::Md5;
 use regex::Regex;
 use sha2::{Digest, Sha256};
@@ -40,7 +47,17 @@ pub fn fix_persian_text(input: &str) -> String {
     // Fix common ZWNJ prefixes/suffixes
     let zwnj = "\u{200C}";
     let mi_re = Regex::new(r"(^|\s)(ن?می)[ \t]+([^\s]+)").unwrap();
-    s = mi_re.replace_all(&s, format!("$1$2{}$3", zwnj)).to_string();
+    // "می" is also a word (wine): join only when the next word ends like a verb.
+    s = mi_re
+        .replace_all(&s, |c: &regex::Captures| {
+            let next = c[3].trim_end_matches(['.', '،', '؛', ':', '!', '؟', '?', ',', ')', '»']);
+            if next.ends_with(['م', 'ی', 'د', 'ت', 'ه', 'ن']) {
+                format!("{}{}{}{}", &c[1], &c[2], zwnj, &c[3])
+            } else {
+                c[0].to_string()
+            }
+        })
+        .to_string();
 
     let ha_re = Regex::new(
         r"([^\s]+)[ \t]+(ها|های|هایی|هایم|هایت|هایش|هایمان|هایتان|هایشان)($|[\s.،؛:!؟?)\]»])",
@@ -91,6 +108,17 @@ pub fn fix_keyboard_layout(input: &str) -> String {
         '[', ']', '{', '}', '(', ')', '<', '>', ':', '"', '|', '?', '!', '@', '#', '$',
         '%', '^', '&', '*', '+', '=', '~', '`',
     ];
+
+    // Caps Lock on: every letter is uppercase, which would map to diacritics.
+    // Mixed case stays as typed, because Shift+letter is a real Persian key.
+    let letters: Vec<char> = input.chars().filter(|c| c.is_ascii_alphabetic()).collect();
+    let lowered;
+    let input = if letters.len() >= 2 && letters.iter().all(|c| c.is_ascii_uppercase()) {
+        lowered = input.to_ascii_lowercase();
+        lowered.as_str()
+    } else {
+        input
+    };
 
     let is_mostly_ascii = input.chars().filter(|c| c.is_ascii_alphabetic()).count()
         >= input.chars().filter(|c| !c.is_ascii() && !c.is_whitespace()).count();
@@ -249,8 +277,22 @@ pub fn base64_encode(input: &str) -> String {
 }
 
 pub fn base64_decode(input: &str) -> Result<String, String> {
-    let bytes = BASE64
-        .decode(input.trim())
+    // Accept what real sources produce: line-wrapped (MIME), URL-safe, unpadded.
+    let compact: String = input
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| match c {
+            '-' => '+',
+            '_' => '/',
+            _ => c,
+        })
+        .collect();
+    let lenient = GeneralPurpose::new(
+        &alphabet::STANDARD,
+        GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+    );
+    let bytes = lenient
+        .decode(compact)
         .map_err(|e| format!("Base64 decode error: {}", e))?;
     String::from_utf8(bytes).map_err(|e| format!("UTF-8 error: {}", e))
 }
@@ -315,6 +357,20 @@ mod keyboard_tests {
         assert_eq!(fix_persian_text("من می\nروم"), "من می\nروم");
         assert_eq!(fix_persian_text("کتاب\nها"), "کتاب\nها");
         assert_eq!(fix_persian_text("می روم و    کتاب ها."), "می\u{200C}روم و کتاب\u{200C}ها.");
+    }
+
+    #[test]
+    fn mi_is_joined_only_before_a_verb() {
+        assert_eq!(fix_persian_text("جام می ناب"), "جام می ناب");
+        assert_eq!(fix_persian_text("نمی دانم."), "نمی\u{200C}دانم.");
+    }
+
+    #[test]
+    fn caps_lock_and_loose_base64_work() {
+        assert_eq!(fix_keyboard_layout("SGHL"), "سلام");
+        for s in ["c2FsYW0=", "c2FsYW0", "c2Fs\nYW0="] {
+            assert_eq!(base64_decode(s).unwrap(), "salam", "{s}");
+        }
     }
 
     #[test]

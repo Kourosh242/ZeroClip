@@ -244,12 +244,32 @@ fn otp_marker_spans(lower: &[char]) -> Vec<(usize, usize)> {
     spans
 }
 
-/// A real one-time code never is a year or (without OTP wording) a round amount.
+fn looks_like_year(run: &str) -> bool {
+    run.len() == 4 && run.parse::<u32>().is_ok_and(|y| (1900..=2100).contains(&y))
+}
+
+/// "code is 2041", "کد: 2041", "2041 is your code": nothing but punctuation and
+/// linking words between the wording and the number. "code of conduct 2025" is not.
+fn directly_names(lower: &[char], (a, b): (usize, usize), start: usize, end: usize) -> bool {
+    let gap: String = if b <= start {
+        lower[b..start].iter().collect()
+    } else if end <= a {
+        lower[end..a].iter().collect()
+    } else {
+        return false;
+    };
+    gap.split(|c: char| c.is_whitespace() || ":：=-".contains(c))
+        .filter(|w| !w.is_empty())
+        .all(|w| matches!(w, "is" | "your" | "است"))
+}
+
+/// A real one-time code is never a year on its own or (without OTP wording) a
+/// round amount.
 fn is_code_shaped(run: &str, near_marker: bool) -> bool {
     if !(4..=8).contains(&run.len()) {
         return false;
     }
-    if run.len() == 4 && run.parse::<u32>().is_ok_and(|y| (1900..=2100).contains(&y)) {
+    if !near_marker && looks_like_year(run) {
         return false;
     }
     let is_round = run.trim_end_matches('0').len() <= run.len().saturating_sub(3);
@@ -287,9 +307,13 @@ fn looks_like_otp(trimmed: &str, is_code: bool) -> bool {
             i += 1;
         }
         let run: String = lower[start..i].iter().collect();
-        let near = markers
-            .iter()
-            .any(|&(a, b)| start.saturating_sub(b) <= OTP_NEAR && a.saturating_sub(i) <= OTP_NEAR);
+        let near = markers.iter().any(|&(a, b)| {
+            if looks_like_year(&run) {
+                directly_names(&lower, (a, b), start, i)
+            } else {
+                start.saturating_sub(b) <= OTP_NEAR && a.saturating_sub(i) <= OTP_NEAR
+            }
+        });
         if near && is_code_shaped(&run, true) {
             return true;
         }
@@ -402,6 +426,16 @@ mod tests {
         }
         // A code-shaped 6-digit number still is one.
         assert_eq!(classify_text("482915").0, ContentCategory::SensitiveOtp);
+    }
+
+    #[test]
+    fn year_shaped_codes_need_direct_wording() {
+        for t in ["Your code is 2041", "کد: 1999", "2041 is your code"] {
+            assert_eq!(classify_text(t).0, ContentCategory::SensitiveOtp, "{t}");
+        }
+        for t in ["code of conduct 2025", "کد تخفیف نوروز 1999"] {
+            assert_ne!(classify_text(t).0, ContentCategory::SensitiveOtp, "{t}");
+        }
     }
 
     #[test]

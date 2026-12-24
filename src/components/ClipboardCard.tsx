@@ -69,7 +69,9 @@ function ClipboardCardInner({
   }
 
   const remainingBurn =
-    item.expires_at != null ? Math.max(0, item.expires_at - nowSec) : null;
+    !item.is_pinned && item.expires_at != null
+      ? Math.max(0, item.expires_at - nowSec)
+      : null;
 
   const fileNames = isFiles
     ? item.content

@@ -11,9 +11,15 @@ interface ClipState {
   incognito: boolean;
   settings: AppSettings;
   isSettingsOpen: boolean;
-  isActionsOpen: boolean;
+  /** Item the quick-actions menu works on: a snapshot, so new copies cannot swap it. */
+  actionsItem: ClipboardItem | null;
   /** Which destructive action is waiting for confirmation. */
-  confirmDialog: "panic" | "clear" | null;
+  confirmDialog: "panic" | "clear" | "pinned" | null;
+  /** Pinned item waiting for its delete confirmation. */
+  pendingDeleteId: number | null;
+  loadError: string | null;
+  /** The stored history cannot be decrypted with the current key. */
+  historyUnreadable: boolean;
   toastMessage: string | null;
   shortcutError: string | null;
   /** False while the window is hidden: nothing is fetched, no list is kept in memory. */
@@ -26,8 +32,12 @@ interface ClipState {
   setSelectedId: (id: number | null) => void;
   setWindowVisible: (visible: boolean) => void;
   setSettingsOpen: (open: boolean) => void;
-  setActionsOpen: (open: boolean) => void;
+  openActions: (item: ClipboardItem) => void;
+  closeActions: () => void;
   setConfirmDialog: (kind: "panic" | "clear" | null) => void;
+  confirmDeletePinned: () => Promise<void>;
+  fetchHistoryStatus: () => Promise<void>;
+  dismissHistoryWarning: () => void;
   showToast: (msg: string) => void;
   resetForHide: () => void;
 
@@ -84,8 +94,11 @@ export const useClipStore = create<ClipState>((set, get) => ({
   incognito: false,
   settings: DEFAULT_SETTINGS,
   isSettingsOpen: false,
-  isActionsOpen: false,
+  actionsItem: null,
   confirmDialog: null,
+  pendingDeleteId: null,
+  loadError: null,
+  historyUnreadable: false,
   toastMessage: null,
   shortcutError: null,
   windowVisible: false,
@@ -96,12 +109,13 @@ export const useClipStore = create<ClipState>((set, get) => ({
   setSelectedId: (selectedId) => set({ selectedId }),
   setWindowVisible: (windowVisible) => set({ windowVisible }),
   setSettingsOpen: (isSettingsOpen) => set({ isSettingsOpen }),
-  setActionsOpen: (isActionsOpen) => set({ isActionsOpen }),
+  openActions: (actionsItem) => set({ actionsItem, selectedId: actionsItem.id }),
+  closeActions: () => set({ actionsItem: null }),
   setConfirmDialog: (confirmDialog) =>
     set(
       confirmDialog
-        ? { confirmDialog, isSettingsOpen: false, isActionsOpen: false }
-        : { confirmDialog }
+        ? { confirmDialog, isSettingsOpen: false, actionsItem: null }
+        : { confirmDialog, pendingDeleteId: null }
     ),
   showToast: (msg) => {
     set({ toastMessage: msg });
@@ -124,8 +138,10 @@ export const useClipStore = create<ClipState>((set, get) => ({
       activeFilter: "all",
       selectedId: null,
       isSettingsOpen: false,
-      isActionsOpen: false,
+      actionsItem: null,
       confirmDialog: null,
+      pendingDeleteId: null,
+      loadError: null,
       toastMessage: null,
     });
   },
@@ -140,9 +156,19 @@ export const useClipStore = create<ClipState>((set, get) => ({
         query: searchQuery.trim() || null,
         filter: activeFilter === "all" ? null : activeFilter,
       });
-      if (my === fetchSeq) set({ items, loaded: true });
+      if (my === fetchSeq) set({ items, loaded: true, loadError: null });
+    } catch (err) {
+      if (my === fetchSeq) set({ items: [], loaded: true, loadError: errText(err) });
+    }
+  },
+
+  fetchHistoryStatus: async () => {
+    try {
+      set({ historyUnreadable: await invoke<boolean>("get_history_unreadable") });
     } catch {}
   },
+
+  dismissHistoryWarning: () => set({ historyUnreadable: false }),
 
   fetchSettings: async () => {
     try {
@@ -196,18 +222,43 @@ export const useClipStore = create<ClipState>((set, get) => ({
   },
 
   deleteItem: async (id) => {
+    // A pinned item is never removed by a single key press or click.
+    if (get().items.find((i) => i.id === id)?.is_pinned) {
+      set({
+        confirmDialog: "pinned",
+        pendingDeleteId: id,
+        isSettingsOpen: false,
+        actionsItem: null,
+      });
+      return;
+    }
     try {
       await invoke("delete_item", { id });
       await get().fetchItems();
-    } catch {}
+    } catch (err) {
+      get().showToast(`${i18n.t("toast.error")} ${errText(err)}`);
+    }
+  },
+
+  confirmDeletePinned: async () => {
+    const id = get().pendingDeleteId;
+    if (id === null) return;
+    await invoke("delete_item", { id });
+    set({ selectedId: null, pendingDeleteId: null });
+    await get().fetchItems();
   },
 
   panicWipe: async () => {
     // A security action must never report success when it failed. The error is
     // re-thrown so the caller can show it; the success toast is only shown after
     // the backend confirmed the wipe.
-    await invoke("panic_wipe");
-    set({ items: [], selectedId: null });
+    try {
+      await invoke("panic_wipe");
+    } finally {
+      // Even a partial failure may have removed rows: show what is really left.
+      set({ selectedId: null });
+      await get().fetchItems();
+    }
   },
 
   clearUnpinned: async () => {

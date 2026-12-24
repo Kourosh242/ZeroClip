@@ -1,27 +1,47 @@
+import { useEffect } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
 import { Flame, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useClipStore } from "../store/useClipStore";
 
-/** Confirmation for the two destructive actions (no native window.confirm). */
+/** Confirmation for the destructive actions (no native window.confirm). */
 export function ConfirmDialog() {
   const { t } = useTranslation();
   const kind = useClipStore((s) => s.confirmDialog);
   const setConfirmDialog = useClipStore((s) => s.setConfirmDialog);
   const panicWipe = useClipStore((s) => s.panicWipe);
   const clearUnpinned = useClipStore((s) => s.clearUnpinned);
+  const confirmDeletePinned = useClipStore((s) => s.confirmDeletePinned);
   const showToast = useClipStore((s) => s.showToast);
+
+  // Give the keyboard back to the search box when the dialog closes.
+  useEffect(() => {
+    if (!kind) return;
+    return () => document.getElementById("zeroclip-search-input")?.focus();
+  }, [kind]);
 
   if (!kind) return null;
   const isPanic = kind === "panic";
   const Icon = isPanic ? Flame : Trash2;
-  const title = t(isPanic ? "panicWipe" : "clearHistory");
+  const copy = {
+    panic: { title: "panicWipe", text: "panicConfirm", done: "toast.wiped", run: panicWipe },
+    clear: { title: "clearHistory", text: "clearConfirm", done: "toast.cleared", run: clearUnpinned },
+    pinned: {
+      title: "deletePinned",
+      text: "deletePinnedConfirm",
+      done: "toast.deleted",
+      run: confirmDeletePinned,
+    },
+  }[kind];
+  const title = t(copy.title);
 
   const confirm = async () => {
+    // Start first: closing the dialog forgets which pinned item was meant.
+    const running = copy.run();
     setConfirmDialog(null);
     try {
-      await (isPanic ? panicWipe() : clearUnpinned());
-      showToast(t(isPanic ? "toast.wiped" : "toast.cleared"));
+      await running;
+      showToast(t(copy.done));
     } catch (err) {
       // Never claim something was deleted when the backend failed.
       showToast(`${t("toast.error")} ${String(err)}`);
@@ -55,7 +75,7 @@ export function ConfirmDialog() {
           <span>{title}</span>
         </div>
         <p className="text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed mb-4">
-          {t(isPanic ? "panicConfirm" : "clearConfirm")}
+          {t(copy.text)}
         </p>
         <div className="flex justify-end gap-2">
           {/* Cancel has the focus, so a stray Enter never deletes anything. */}

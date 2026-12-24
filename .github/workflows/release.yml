@@ -189,7 +189,10 @@ jobs:
           releaseName: ZeroClip v__VERSION__
           releaseBody: ${{ steps.notes.outputs.body }}
           releaseDraft: false
-          prerelease: false
+          # Published as a pre-release first: `releases/latest` (the updater feed)
+          # skips pre-releases, so users only see it once both architectures are in
+          # and `verify-update-feed` has passed.
+          prerelease: true
           includeUpdaterJson: true
           updaterJsonPreferNsis: true
           args: --target ${{ matrix.target }}
@@ -198,7 +201,7 @@ jobs:
     needs: publish-tauri
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write # only to promote the verified pre-release
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -294,3 +297,8 @@ jobs:
           print("latest.json OK: both architectures present, signed by the tauri.conf.json pubkey, URLs live.")
           PYEOF
           python3 check_feed.py
+
+      - name: Promote the verified pre-release to latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --prerelease=false --latest

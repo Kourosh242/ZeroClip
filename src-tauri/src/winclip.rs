@@ -116,6 +116,12 @@ pub fn clipboard_excluded_by_format() -> bool {
     false
 }
 
+/// Empties the Windows clipboard history (`Win+V`). Items the user pinned there
+/// are kept by Windows itself. Returns false when history is off or unavailable.
+pub fn clear_history() -> bool {
+    windows::ApplicationModel::DataTransfer::Clipboard::ClearHistory().unwrap_or(false)
+}
+
 // ---------------------------------------------------------------------------
 // Process names (clipboard owner = the app that actually copied)
 // ---------------------------------------------------------------------------

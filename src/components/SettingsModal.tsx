@@ -53,6 +53,10 @@ export function SettingsModal() {
   }, []);
 
   const handleShortcutKey = (e: ReactKeyboardEvent<HTMLInputElement>) => {
+    // Plain Tab / Esc keep their normal meaning, or the box traps the keyboard.
+    if ((e.key === "Tab" || e.key === "Escape") && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      return;
+    }
     e.preventDefault();
     e.stopPropagation();
     const combo = shortcutFromEvent(e.nativeEvent);

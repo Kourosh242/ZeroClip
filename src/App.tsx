@@ -34,7 +34,9 @@ export default function App() {
   const selectedId = useClipStore((s) => s.selectedId);
   const incognito = useClipStore((s) => s.incognito);
   const isSettingsOpen = useClipStore((s) => s.isSettingsOpen);
-  const isActionsOpen = useClipStore((s) => s.isActionsOpen);
+  const actionsItem = useClipStore((s) => s.actionsItem);
+  const loadError = useClipStore((s) => s.loadError);
+  const historyUnreadable = useClipStore((s) => s.historyUnreadable);
   const confirmDialog = useClipStore((s) => s.confirmDialog);
   const setConfirmDialog = useClipStore((s) => s.setConfirmDialog);
   const toastMessage = useClipStore((s) => s.toastMessage);
@@ -42,7 +44,10 @@ export default function App() {
   const shortcut = useClipStore((s) => s.settings.shortcut);
 
   const setSelectedId = useClipStore((s) => s.setSelectedId);
-  const setActionsOpen = useClipStore((s) => s.setActionsOpen);
+  const openActions = useClipStore((s) => s.openActions);
+  const closeActions = useClipStore((s) => s.closeActions);
+  const fetchHistoryStatus = useClipStore((s) => s.fetchHistoryStatus);
+  const dismissHistoryWarning = useClipStore((s) => s.dismissHistoryWarning);
   const setSettingsOpen = useClipStore((s) => s.setSettingsOpen);
   const setWindowVisible = useClipStore((s) => s.setWindowVisible);
   const fetchItems = useClipStore((s) => s.fetchItems);
@@ -56,12 +61,16 @@ export default function App() {
 
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
-  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
+  const [tick, setTick] = useState(0);
+  // Read the clock whenever the list changes too, so a countdown is never drawn
+  // with a stale time.
+  const nowSec = useMemo(() => Math.floor(Date.now() / 1000), [items, tick]);
 
   // ---------------------------------------------------------------- lifecycle
   useEffect(() => {
     fetchSettings();
     fetchShortcutStatus();
+    fetchHistoryStatus();
     // If the window is already visible when React mounts, load the list right away.
     if (document.visibilityState === "visible") {
       setWindowVisible(true);
@@ -84,6 +93,7 @@ export default function App() {
         setVisibleCount(PAGE_SIZE);
         fetchSettings();
         fetchShortcutStatus();
+        fetchHistoryStatus();
         fetchItems();
         setTimeout(() => {
           if (useClipStore.getState().confirmDialog) return;
@@ -114,6 +124,7 @@ export default function App() {
     fetchItems,
     fetchSettings,
     fetchShortcutStatus,
+    fetchHistoryStatus,
     resetForHide,
     setWindowVisible,
     setConfirmDialog,
@@ -126,11 +137,14 @@ export default function App() {
   }, [searchQuery, activeFilter, fetchItems]);
 
   // ------------------------------------------------------------- derived data
-  const hasBurn = useMemo(() => items.some((i) => i.expires_at != null), [items]);
+  const hasBurn = useMemo(
+    () => items.some((i) => !i.is_pinned && i.expires_at != null),
+    [items]
+  );
 
   useEffect(() => {
     if (!hasBurn) return;
-    const id = setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 1000);
+    const id = setInterval(() => setTick((v) => v + 1), 1000);
     return () => clearInterval(id);
   }, [hasBurn]);
 
@@ -149,19 +163,27 @@ export default function App() {
   }, [visibleItems, selectedId]);
   const selectedItem = visibleItems[selectedIndex] ?? null;
 
+  // A re-sort (pin / unpin) can move the selection past the rendered page.
+  useEffect(() => {
+    if (selectedId !== null && selectedIndex >= visibleCount) {
+      setVisibleCount(selectedIndex + 10);
+    }
+  }, [selectedId, selectedIndex]);
+
+  const selectedRendered = selectedIndex < visibleCount;
   useEffect(() => {
     if (!selectedItem) return;
     document
       .getElementById(`clip-item-${selectedItem.id}`)
       ?.scrollIntoView({ block: "nearest" });
-  }, [selectedItem?.id]);
+  }, [selectedItem?.id, selectedItem?.is_pinned, selectedRendered]);
 
   // ------------------------------------------------------ keyboard handling
   const live = useRef({ selectedItem, modalOpen: false });
   live.current = {
     selectedItem,
     modalOpen:
-      isSettingsOpen || isActionsOpen || contextMenu !== null || confirmDialog !== null,
+      isSettingsOpen || actionsItem !== null || contextMenu !== null || confirmDialog !== null,
   };
 
   // Layer 1: capture phase, matched on the physical key (works with Persian layout).
@@ -200,12 +222,12 @@ export default function App() {
         if (confirmDialog) setConfirmDialog(null);
         else if (contextMenu) setContextMenu(null);
         else if (isSettingsOpen) setSettingsOpen(false);
-        else if (isActionsOpen) setActionsOpen(false);
+        else if (actionsItem) closeActions();
         else hideWindow();
         return;
       }
       // The list must not react while a dialog is on top of it.
-      if (isSettingsOpen || isActionsOpen || contextMenu || confirmDialog) return;
+      if (isSettingsOpen || actionsItem || contextMenu || confirmDialog) return;
 
       const searchValue =
         e.target instanceof HTMLInputElement ? e.target.value : "";
@@ -227,14 +249,17 @@ export default function App() {
       } else if (e.key === "Tab" && selectedItem) {
         e.preventDefault();
         if (selectedItem.category !== "image" && selectedItem.category !== "files") {
-          setActionsOpen(true);
+          openActions(selectedItem);
         }
       } else if (e.key === "Delete" && selectedItem && searchValue.length === 0) {
         // While text is in the search box, Delete edits the text instead.
         e.preventDefault();
         const neighbour =
           visibleItems[selectedIndex + 1] ?? visibleItems[selectedIndex - 1];
-        setSelectedId(neighbour ? neighbour.id : null);
+        // A pinned item asks first, so the selection stays on it until then.
+        if (!selectedItem.is_pinned) {
+          setSelectedId(neighbour ? neighbour.id : null);
+        }
         deleteItem(selectedItem.id);
       }
     };
@@ -246,12 +271,13 @@ export default function App() {
     selectedIndex,
     selectedItem,
     isSettingsOpen,
-    isActionsOpen,
+    actionsItem,
     contextMenu,
     confirmDialog,
     setConfirmDialog,
     setSelectedId,
-    setActionsOpen,
+    openActions,
+    closeActions,
     setSettingsOpen,
     pasteItem,
     deleteItem,
@@ -263,10 +289,10 @@ export default function App() {
   const handlePaste = useCallback((id: number) => pasteItem(id, true), [pasteItem]);
   const handleOpenActions = useCallback(
     (id: number) => {
-      setSelectedId(id);
-      setActionsOpen(true);
+      const item = useClipStore.getState().items.find((i) => i.id === id);
+      if (item) openActions(item);
     },
-    [setSelectedId, setActionsOpen]
+    [openActions]
   );
   const handleContextMenu = useCallback(
     (e: ReactMouseEvent, item: ClipboardItem) => {
@@ -308,11 +334,32 @@ export default function App() {
         </button>
       )}
 
+      {historyUnreadable && (
+        <button
+          onClick={dismissHistoryWarning}
+          className="flex items-center justify-center gap-2 bg-rose-500/15 px-3 py-1 text-[11px] font-medium text-rose-400 hover:bg-rose-500/25"
+        >
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+          <span>{t("historyUnreadable")}</span>
+        </button>
+      )}
+
       <div
         className="flex-1 space-y-1 overflow-y-auto p-3"
         onScroll={handleScroll}
       >
-        {!loaded ? null : visibleItems.length === 0 ? (
+        {!loaded ? null : loadError ? (
+          <div className="flex h-full flex-col items-center justify-center gap-2 text-center">
+            <p className="text-sm font-medium text-rose-400">{t("loadError")}</p>
+            <p className="max-w-full break-words text-xs text-zinc-500">{loadError}</p>
+            <button
+              onClick={() => fetchItems()}
+              className="rounded-lg bg-emerald-500/15 px-3 py-1.5 text-xs text-emerald-500"
+            >
+              {t("retry")}
+            </button>
+          </div>
+        ) : visibleItems.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center text-center">
             <p className="text-sm font-medium text-zinc-400">{t("emptyState")}</p>
             <p className="mt-1 text-xs text-zinc-500">{t("emptyHint")}</p>
@@ -323,7 +370,7 @@ export default function App() {
               key={item.id}
               item={item}
               isSelected={item.id === selectedItem?.id}
-              nowSec={item.expires_at != null ? nowSec : 0}
+              nowSec={!item.is_pinned && item.expires_at != null ? nowSec : 0}
               onSelect={handleSelect}
               onPaste={handlePaste}
               onOpenActions={handleOpenActions}
@@ -352,12 +399,7 @@ export default function App() {
         </div>
       )}
 
-      {isActionsOpen && selectedItem && (
-        <QuickActionsMenu
-          item={selectedItem}
-          onClose={() => setActionsOpen(false)}
-        />
-      )}
+      {actionsItem && <QuickActionsMenu item={actionsItem} onClose={closeActions} />}
 
       {contextMenu && (
         <ContextMenu
