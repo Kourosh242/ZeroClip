@@ -1,8 +1,8 @@
 # Changelog
 
-## [1.8.0] - 2026-12-26
+## [1.8.0] - 2026-12-28
 
-> 64 unit tests. Manual desktop checks are in §16 of
+> 102 unit tests. Manual desktop checks are in §16 of
 > [`docs/TESTING.md`](./docs/TESTING.md).
 
 ### Added

@@ -229,3 +229,19 @@ When everything is checked, fill in the memory table, add the demo GIF
 | 15.7 | Test profile only: remove the `com.kourosh242.zeroclip` credential, restart. | Warning banner; `zeroclip.db.unreadable.bak` exists; 🔥 removes it. |
 | 15.8 | Search and save a large image with 5000 items in history. | The window stays responsive. |
 | 15.9 | Push the release tag and watch Actions. | Pre-release until `verify-update-feed` passes, then Latest. |
+
+## 16. v1.8.0 features
+
+| # | Steps | Expected |
+| :-- | :-- | :-- |
+| 16.1 | Settings → Backup: export all items to a `.zcbackup` file. On a clean profile, import it. | Items merge in (pinned kept); nothing already present is overwritten. |
+| 16.2 | Import the same backup with a wrong password. | Rejected with an error; history unchanged. |
+| 16.3 | Export a backup, then search the file's bytes for a one-time code that is in your history. | The code's value does not appear in the file. |
+| 16.4 | Select a text item, press `Ctrl+E` (also right-click / Quick Actions), edit it, paste into Notepad. | The edited text is pasted; the stored item is unchanged. |
+| 16.5 | Quick Actions on `123` (number to Persian words) and on a messy multi-line text (cleanup). | Persian words for the number; cleaned text copied, original item untouched. |
+| 16.6 | Delete an item, press `Ctrl+Z` within 30 s. Repeat and quit the app instead. | Undo restores it; after quitting, the deletion is permanent. |
+| 16.7 | Clear History, then Panic Wipe. | Neither offers Undo. |
+| 16.8 | Copy a dangerous command (e.g. `rm -rf /`), then paste it from ZeroClip. Cancel the confirmation. | A warning badge is shown; cancelling pastes nothing. |
+| 16.9 | Enable Screen-share mode; look at card, OTP, JSON/JWT and image items. Turn it off. | Those items are blurred while it is on; fully visible when off. |
+| 16.10 | Hover a copied `https://…` text and a `javascript:…` text. | The https item has an open-link button; the other does not. |
+| 16.11 | Open the Colors filter, then the JSON/JWT filter. | Each shows only matching items. |
