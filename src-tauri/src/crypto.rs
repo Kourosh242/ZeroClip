@@ -1,6 +1,6 @@
 use aes_gcm::{
-    aead::{Aead, KeyInit, OsRng},
-    Aes256Gcm, Nonce,
+    aead::{Aead, AeadInPlace, KeyInit, OsRng},
+    Aes256Gcm, Nonce, Tag,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use keyring::Entry;
@@ -156,6 +156,46 @@ impl CryptoManager {
         cipher
             .decrypt(nonce, ciphertext)
             .map_err(|_| "Decryption error".to_string())
+    }
+
+    /// [`CryptoManager::encrypt_bytes`] inside one buffer: `buf[offset..offset + 12]`
+    /// is reserved for the nonce, the rest is the plain text. Appends the tag.
+    pub fn encrypt_in_place(&self, buf: &mut Vec<u8>, offset: usize) -> Result<(), String> {
+        let cipher = Aes256Gcm::new_from_slice(&self.key)
+            .map_err(|e| format!("Cipher init error: {}", e))?;
+        let mut nonce_bytes = [0u8; 12];
+        OsRng.fill_bytes(&mut nonce_bytes);
+        buf[offset..offset + 12].copy_from_slice(&nonce_bytes);
+        let tag = cipher
+            .encrypt_in_place_detached(
+                Nonce::from_slice(&nonce_bytes),
+                &[],
+                &mut buf[offset + 12..],
+            )
+            .map_err(|_| "Encryption error".to_string())?;
+        buf.extend_from_slice(&tag);
+        Ok(())
+    }
+
+    /// Opens `nonce || ciphertext || tag` starting at `offset`, in place. Returns
+    /// where the plain text now is.
+    pub fn decrypt_in_place(
+        &self,
+        buf: &mut [u8],
+        offset: usize,
+    ) -> Result<std::ops::Range<usize>, String> {
+        if buf.len() < offset + 12 + 16 {
+            return Err("Ciphertext too short".to_string());
+        }
+        let cipher = Aes256Gcm::new_from_slice(&self.key)
+            .map_err(|e| format!("Cipher init error: {}", e))?;
+        let (start, end) = (offset + 12, buf.len() - 16);
+        let nonce = *Nonce::from_slice(&buf[offset..start]);
+        let tag = *Tag::from_slice(&buf[end..]);
+        cipher
+            .decrypt_in_place_detached(&nonce, &[], &mut buf[start..end], &tag)
+            .map_err(|_| "Decryption error".to_string())?;
+        Ok(start..end)
     }
 
     /// Returns base64(nonce || ciphertext).

@@ -73,6 +73,16 @@ pub fn process_rgba(width: u32, height: u32, mut rgba: Vec<u8>) -> Result<Proces
     })
 }
 
+/// Reads only the header: true when the decoded pixels stay within
+/// [`MAX_RAW_BYTES`].
+pub fn fits_in_memory(png: &[u8]) -> bool {
+    image::ImageReader::new(Cursor::new(png))
+        .with_guessed_format()
+        .ok()
+        .and_then(|reader| reader.into_dimensions().ok())
+        .is_some_and(|(w, h)| u64::from(w) * u64::from(h) <= MAX_RAW_BYTES as u64 / 4)
+}
+
 /// Decodes stored PNG bytes back to raw RGBA pixels: (width, height, rgba).
 pub fn decode_png(png: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     let img = image::load_from_memory(png).map_err(|e| format!("PNG decode error: {}", e))?;

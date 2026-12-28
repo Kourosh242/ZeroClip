@@ -1,10 +1,10 @@
 <div align="center">
   <img src="./app-icon.svg" alt="ZeroClip Logo" width="110" height="110" />
-  <h1>⚡ ZeroClip (v1.7.0)</h1>
+  <h1>⚡ ZeroClip (v1.8.0)</h1>
   <p><strong>Ultra-fast, zero-bloat, AES-256 encrypted Clipboard Manager for Windows 10 & 11</strong></p>
 
   <p>
-    <img src="https://img.shields.io/badge/Version-1.7.0-10B981?style=flat-square" alt="Version" />
+    <img src="https://img.shields.io/badge/Version-1.8.0-10B981?style=flat-square" alt="Version" />
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20(x64%20%26%20x86)-06B6D4?style=flat-square" alt="Platform" />
     <img src="https://img.shields.io/badge/Built%20with-Rust%20%26%20Tauri%20v2-orange?style=flat-square" alt="Tauri" />
     <img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="License" />
@@ -18,7 +18,7 @@
 <!-- TODO: replace with a real screen recording: ./docs/demo.gif -->
 > 🎞️ **Demo GIF:** _placeholder – `docs/demo.gif` (Alt+V → search → Enter → paste an image)._
 
-> ✅ **v1.7.0:** CI compiles it on Windows, runs the unit tests and builds the app. Grab the x64 or x86 installer from [Releases](https://github.com/Kourosh242/ZeroClip/releases/latest) — each one is signed for in-app updates.
+> ✅ **v1.8.0:** CI compiles it on Windows, runs the unit tests and builds the app. Grab the x64 or x86 installer from [Releases](https://github.com/Kourosh242/ZeroClip/releases/latest) — each one is signed for in-app updates.
 
 ---
 
@@ -63,8 +63,8 @@ Want to check it yourself? Open **Task Manager → Details**, add the **Memory (
 
 ## 📥 Download & Install
 Download the latest Windows installer (x64 & x86) from [Releases](https://github.com/Kourosh242/ZeroClip/releases/latest):
-- `ZeroClip_1.7.0_x64-setup.exe` (Windows 10/11 64-bit)
-- `ZeroClip_1.7.0_x86-setup.exe` (Windows 10/11 32-bit)
+- `ZeroClip_1.8.0_x64-setup.exe` (Windows 10/11 64-bit)
+- `ZeroClip_1.8.0_x86-setup.exe` (Windows 10/11 32-bit)
 
 **About the install folder:** setup is **per-user** (no Administrator rights) and defaults to `%LOCALAPPDATA%\ZeroClip`. On the folder page you can **type** any path (for example `D:\Apps\ZeroClip`), including another drive. The chosen path is saved and later updates install there. Folders such as `C:\Program Files` are not writable for a per-user install and cannot be selected. The Browse button is Windows' legacy folder picker, which has no address bar — typing the path is the reliable way to reach another drive.
 
@@ -106,19 +106,20 @@ npx tauri signer generate --ci -w ~/.zeroclip-secrets/zeroclip.key   # asks for 
    only checks that the key is non-empty).
 3. Back up `zeroclip.key` + its password **offline** (password manager / encrypted USB).
    Never commit them; `.gitignore` covers `.tauri/`, `.secrets/`, `.zeroclip-secrets/`, `*.key`.
-4. Tag a release (`git tag v1.7.0 && git push origin v1.7.0`). The workflow builds and
+4. Tag a release (`git tag v1.8.0 && git push origin v1.8.0`). The workflow builds and
    signs both architectures, publishes the installers + `.sig` files + `latest.json`, and
    `verify-update-feed` fails if either `windows-x86_64` or `windows-i686` has no signature.
    The release stays a pre-release until that check passes, then it is promoted to latest.
 </details>
 
-## 🚀 What's New in v1.7.0
-- **Pinned items are safe:** Panic Wipe keeps them, and deleting one asks first. The `Win+V` history is wiped too.
-- **Pin fixes:** an unpinned one-time code burns again, and an unpinned old item is not removed at once.
-- **Keyboard:** the Quick Actions menu is fully usable without a mouse.
-- **Reliability:** heavy work is off the UI thread; load errors and a lost encryption key are reported.
+## 🚀 What's New in v1.8.0
 
-See [CHANGELOG.md](./CHANGELOG.md) for the complete list.
+- Password-protected backup (export and import) in Settings
+- Edit a text before pasting it (`Ctrl+E`)
+- Number to Persian words and text cleanup
+- Undo a delete for 30 seconds (`Ctrl+Z`)
+- Dangerous-command warning and screen-share mode
+- Open-link button, colour and JSON/JWT filters, source and creator links
 
 ## ⌨️ Keyboard Shortcuts
 | Shortcut | Action |
@@ -130,6 +131,8 @@ See [CHANGELOG.md](./CHANGELOG.md) for the complete list.
 | `Tab` | Open Quick Actions menu |
 | `Ctrl + P` | Pin / Unpin item |
 | `Ctrl + F` | Focus search |
+| `Ctrl + E` | Edit before pasting |
+| `Ctrl + Z` | Undo delete (30 s, empty search box) |
 | `Delete` | Delete item (when the search box is empty; a pinned item asks first) |
 | `Esc` | Hide window |
 

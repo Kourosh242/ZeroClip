@@ -1,7 +1,8 @@
-import { Pin, Trash2, Wand2, Save, ClipboardPaste } from "lucide-react";
+import { Pin, Trash2, Wand2, Save, ClipboardPaste, Pencil, Globe } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { ClipboardItem } from "../types";
 import { useClipStore } from "../store/useClipStore";
+import { isWebLink } from "../utils/content";
 
 interface Props {
   x: number;
@@ -12,7 +13,7 @@ interface Props {
 }
 
 const MENU_WIDTH = 210;
-const MENU_HEIGHT = 190;
+const MENU_HEIGHT = 250;
 
 /** ZeroClip's own right-click menu (the native browser menu is disabled). */
 export function ContextMenu({ x, y, item, onClose, onOpenActions }: Props) {
@@ -21,6 +22,8 @@ export function ContextMenu({ x, y, item, onClose, onOpenActions }: Props) {
   const togglePin = useClipStore((s) => s.togglePin);
   const deleteItem = useClipStore((s) => s.deleteItem);
   const saveImage = useClipStore((s) => s.saveImage);
+  const openEditor = useClipStore((s) => s.openEditor);
+  const openLink = useClipStore((s) => s.openLink);
 
   const left = Math.max(4, Math.min(x, window.innerWidth - MENU_WIDTH - 4));
   const top = Math.max(4, Math.min(y, window.innerHeight - MENU_HEIGHT - 4));
@@ -55,6 +58,30 @@ export function ContextMenu({ x, y, item, onClose, onOpenActions }: Props) {
           <ClipboardPaste className="h-3.5 w-3.5 text-emerald-500" />
           <span>{t("actions.paste")}</span>
         </button>
+        {!isImage && !isFiles && (
+          <button
+            className={row}
+            onClick={() => {
+              onClose();
+              openEditor(item.id);
+            }}
+          >
+            <Pencil className="h-3.5 w-3.5 text-emerald-500" />
+            <span>{t("actions.edit")}</span>
+          </button>
+        )}
+        {item.category === "link" && isWebLink(item.content) && (
+          <button
+            className={row}
+            onClick={() => {
+              onClose();
+              openLink(item.id);
+            }}
+          >
+            <Globe className="h-3.5 w-3.5 text-blue-400" />
+            <span>{t("actions.openLink")}</span>
+          </button>
+        )}
         <button
           className={row}
           onClick={() => {

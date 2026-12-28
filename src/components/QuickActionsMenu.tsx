@@ -1,8 +1,9 @@
 import React, { useEffect, useRef } from "react";
-import { X, Wand2, Code2, CreditCard } from "lucide-react";
+import { X, Wand2, Code2, CreditCard, Pencil, Type, ListFilter } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { BankInfo, ClipboardItem } from "../types";
 import { useClipStore } from "../store/useClipStore";
+import { errorMessage } from "../utils/errors";
 
 interface Props {
   item: ClipboardItem;
@@ -14,6 +15,7 @@ export function QuickActionsMenu({ item, onClose }: Props) {
   const pasteItem = useClipStore((s) => s.pasteItem);
   const transformItem = useClipStore((s) => s.transformItem);
   const showToast = useClipStore((s) => s.showToast);
+  const openEditor = useClipStore((s) => s.openEditor);
   const canTransform = item.category !== "image" && item.category !== "files";
 
   let bankInfo: BankInfo | null = null;
@@ -58,7 +60,7 @@ export function QuickActionsMenu({ item, onClose }: Props) {
       await transformItem(item.id, action);
       onClose();
     } catch (err) {
-      showToast(`${t("toast.error")} ${typeof err === "string" ? err : String(err)}`);
+      showToast(`${t("toast.error")} ${errorMessage(err)}`);
     } finally {
       busy.current = false;
     }
@@ -139,6 +141,31 @@ export function QuickActionsMenu({ item, onClose }: Props) {
 
           {canTransform && (
             <>
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              void openEditor(item.id);
+            }}
+            className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-start text-xs text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+          >
+            <Pencil className="h-3.5 w-3.5 text-emerald-500" />
+            <span>{t("actions.edit")}</span>
+          </button>
+          <button
+            onClick={(e) => runTransform(e, "number_to_words")}
+            className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-start text-xs text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+          >
+            <Type className="h-3.5 w-3.5 text-emerald-500" />
+            <span>{t("actions.numberToWords")}</span>
+          </button>
+          <button
+            onClick={(e) => runTransform(e, "cleanup_text")}
+            className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-start text-xs text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+          >
+            <ListFilter className="h-3.5 w-3.5 text-emerald-500" />
+            <span>{t("actions.cleanupText")}</span>
+          </button>
+          <div className="my-2 border-t border-zinc-200 dark:border-zinc-800" />
           <button
             onClick={(e) => runTransform(e, "digits_to_en")}
             className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-start text-xs text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800"

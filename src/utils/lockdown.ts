@@ -5,7 +5,7 @@
  * with a Persian keyboard layout (where Ctrl+P produces `e.key === "ح"`).
  */
 
-export type BrowserShortcut = "pin" | "find" | "block" | null;
+export type BrowserShortcut = "pin" | "find" | "edit" | "block" | null;
 
 const CTRL_BLOCKED = new Set([
   "KeyS", "KeyU", "KeyG", "KeyR", "KeyO", "KeyJ", "KeyN", "KeyT", "KeyD", "KeyH",
@@ -20,6 +20,7 @@ export function classifyBrowserShortcut(e: KeyboardEvent): BrowserShortcut {
 
   if (mod && !e.altKey && !e.shiftKey && e.code === "KeyP") return "pin";
   if (mod && !e.altKey && !e.shiftKey && e.code === "KeyF") return "find";
+  if (mod && !e.altKey && !e.shiftKey && e.code === "KeyE") return "edit";
 
   if (mod && e.shiftKey && CTRL_SHIFT_BLOCKED.has(e.code)) return "block";
   if (mod && !e.shiftKey && CTRL_BLOCKED.has(e.code)) return "block";

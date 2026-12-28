@@ -9,6 +9,8 @@ const FILTERS: FilterCategory[] = [
   "bank_card",
   "code",
   "link",
+  "color",
+  "json_jwt",
   "image",
   "files",
 ];

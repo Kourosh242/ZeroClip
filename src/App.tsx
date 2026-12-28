@@ -3,7 +3,7 @@ import type { MouseEvent as ReactMouseEvent, UIEvent } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { useTranslation } from "react-i18next";
 import { Ghost, AlertTriangle } from "lucide-react";
-import { useClipStore } from "./store/useClipStore";
+import { useClipStore, isListStale } from "./store/useClipStore";
 import { SpotlightHeader } from "./components/SpotlightHeader";
 import { CategoryPills } from "./components/CategoryPills";
 import { ClipboardCard } from "./components/ClipboardCard";
@@ -11,11 +11,11 @@ import { QuickActionsMenu } from "./components/QuickActionsMenu";
 import { ContextMenu } from "./components/ContextMenu";
 import { SettingsModal } from "./components/SettingsModal";
 import { ConfirmDialog } from "./components/ConfirmDialog";
+import { EditDialog } from "./components/EditDialog";
+import { UndoBar } from "./components/UndoBar";
 import { ClipboardItem } from "./types";
 import { classifyBrowserShortcut } from "./utils/lockdown";
 import { useAppVersion } from "./utils/version";
-
-const PAGE_SIZE = 50;
 
 interface ContextMenuState {
   x: number;
@@ -55,11 +55,18 @@ export default function App() {
   const fetchShortcutStatus = useClipStore((s) => s.fetchShortcutStatus);
   const resetForHide = useClipStore((s) => s.resetForHide);
   const pasteItem = useClipStore((s) => s.pasteItem);
+  const pasteWhenLoaded = useClipStore((s) => s.pasteWhenLoaded);
   const togglePin = useClipStore((s) => s.togglePin);
   const deleteItem = useClipStore((s) => s.deleteItem);
   const hideWindow = useClipStore((s) => s.hideWindow);
+  const editing = useClipStore((s) => s.editing);
+  const closeEditor = useClipStore((s) => s.closeEditor);
+  const openEditor = useClipStore((s) => s.openEditor);
+  const fetchTrash = useClipStore((s) => s.fetchTrash);
+  const undoDelete = useClipStore((s) => s.undoDelete);
+  const loadMore = useClipStore((s) => s.loadMore);
 
-  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
+  const listRef = useRef<HTMLDivElement>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [tick, setTick] = useState(0);
   // Read the clock whenever the list changes too, so a countdown is never drawn
@@ -71,6 +78,7 @@ export default function App() {
     fetchSettings();
     fetchShortcutStatus();
     fetchHistoryStatus();
+    fetchTrash();
     // If the window is already visible when React mounts, load the list right away.
     if (document.visibilityState === "visible") {
       setWindowVisible(true);
@@ -90,10 +98,10 @@ export default function App() {
     add(
       listen("window-shown", () => {
         setWindowVisible(true);
-        setVisibleCount(PAGE_SIZE);
         fetchSettings();
         fetchShortcutStatus();
         fetchHistoryStatus();
+        fetchTrash();
         fetchItems();
         setTimeout(() => {
           if (useClipStore.getState().confirmDialog) return;
@@ -111,7 +119,6 @@ export default function App() {
       listen("window-hidden", () => {
         // Release thumbnails / list state while ZeroClip sits in the tray.
         resetForHide();
-        setVisibleCount(PAGE_SIZE);
         setContextMenu(null);
       })
     );
@@ -125,10 +132,16 @@ export default function App() {
     fetchSettings,
     fetchShortcutStatus,
     fetchHistoryStatus,
+    fetchTrash,
     resetForHide,
     setWindowVisible,
     setConfirmDialog,
   ]);
+
+  // A new filter or search starts at the top of its list.
+  useEffect(() => {
+    listRef.current?.scrollTo({ top: 0 });
+  }, [searchQuery, activeFilter]);
 
   // Server-side search/filter (debounced while typing). Also runs once when visible.
   useEffect(() => {
@@ -163,27 +176,23 @@ export default function App() {
   }, [visibleItems, selectedId]);
   const selectedItem = visibleItems[selectedIndex] ?? null;
 
-  // A re-sort (pin / unpin) can move the selection past the rendered page.
-  useEffect(() => {
-    if (selectedId !== null && selectedIndex >= visibleCount) {
-      setVisibleCount(selectedIndex + 10);
-    }
-  }, [selectedId, selectedIndex]);
-
-  const selectedRendered = selectedIndex < visibleCount;
   useEffect(() => {
     if (!selectedItem) return;
     document
       .getElementById(`clip-item-${selectedItem.id}`)
       ?.scrollIntoView({ block: "nearest" });
-  }, [selectedItem?.id, selectedItem?.is_pinned, selectedRendered]);
+  }, [selectedItem?.id, selectedItem?.is_pinned]);
 
   // ------------------------------------------------------ keyboard handling
   const live = useRef({ selectedItem, modalOpen: false });
   live.current = {
     selectedItem,
     modalOpen:
-      isSettingsOpen || actionsItem !== null || contextMenu !== null || confirmDialog !== null,
+      isSettingsOpen ||
+      actionsItem !== null ||
+      contextMenu !== null ||
+      confirmDialog !== null ||
+      editing !== null,
   };
 
   // Layer 1: capture phase, matched on the physical key (works with Persian layout).
@@ -202,17 +211,27 @@ export default function App() {
       e.preventDefault();
       e.stopPropagation();
       if (e.repeat) return;
+      // The list still shows an earlier search: its selection is not what the
+      // person is looking for.
+      if (action !== "find" && isListStale(useClipStore.getState())) return;
       if (action === "pin") {
         const { selectedItem: current, modalOpen } = live.current;
         if (current && !modalOpen) togglePin(current.id);
+      } else if (action === "edit") {
+        const { selectedItem: current, modalOpen } = live.current;
+        if (current && !modalOpen && current.category !== "image" && current.category !== "files") {
+          openEditor(current.id);
+        }
       } else if (action === "find") {
-        document.getElementById("zeroclip-search-input")?.focus();
+        if (!live.current.modalOpen) {
+          document.getElementById("zeroclip-search-input")?.focus();
+        }
       }
     };
     window.addEventListener("keydown", onKeyCapture, { capture: true });
     return () =>
       window.removeEventListener("keydown", onKeyCapture, { capture: true });
-  }, [togglePin]);
+  }, [togglePin, openEditor]);
 
   // Layer 2: list navigation.
   useEffect(() => {
@@ -221,23 +240,59 @@ export default function App() {
         e.preventDefault();
         if (confirmDialog) setConfirmDialog(null);
         else if (contextMenu) setContextMenu(null);
+        else if (editing) closeEditor();
         else if (isSettingsOpen) setSettingsOpen(false);
         else if (actionsItem) closeActions();
         else hideWindow();
         return;
       }
       // The list must not react while a dialog is on top of it.
-      if (isSettingsOpen || actionsItem || contextMenu || confirmDialog) return;
+      if (isSettingsOpen || actionsItem || contextMenu || confirmDialog || editing) return;
 
       const searchValue =
         e.target instanceof HTMLInputElement ? e.target.value : "";
+
+      // A click on a card or filter takes the focus away: typing still searches.
+      // Focusing during keydown makes this very key land in the box.
+      const typing = e.key.length === 1 || e.key === "Backspace";
+      if (
+        typing &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        !e.metaKey &&
+        !(e.target instanceof HTMLInputElement)
+      ) {
+        document.getElementById("zeroclip-search-input")?.focus();
+        return;
+      }
+
+      // Ctrl+Z brings back a deleted item (physical key: works with any layout).
+      if (e.ctrlKey && !e.shiftKey && !e.altKey && e.code === "KeyZ" && !searchValue) {
+        if (useClipStore.getState().trash) {
+          e.preventDefault();
+          if (!e.repeat) undoDelete();
+        }
+        return;
+      }
+
+      // Right after typing, the list still belongs to the previous search. Enter
+      // waits for the new results; the other list keys do nothing until then.
+      if (
+        ["ArrowDown", "ArrowUp", "Enter", "Tab", "Delete"].includes(e.key) &&
+        !(e.key === "Delete" && searchValue.length > 0) &&
+        isListStale(useClipStore.getState())
+      ) {
+        e.preventDefault();
+        if (e.key === "Enter" && !e.repeat) pasteWhenLoaded(!e.shiftKey);
+        return;
+      }
 
       if (e.key === "ArrowDown") {
         e.preventDefault();
         const next = Math.min(selectedIndex + 1, visibleItems.length - 1);
         if (next >= 0) {
-          setVisibleCount((v) => Math.max(v, next + 10));
           setSelectedId(visibleItems[next].id);
+          if (next >= visibleItems.length - 10) void loadMore();
         }
       } else if (e.key === "ArrowUp") {
         e.preventDefault();
@@ -245,7 +300,8 @@ export default function App() {
         if (visibleItems[prev]) setSelectedId(visibleItems[prev].id);
       } else if (e.key === "Enter" && selectedItem) {
         e.preventDefault();
-        pasteItem(selectedItem.id, !e.shiftKey);
+        // A held key must not paste again and again.
+        if (!e.repeat) pasteItem(selectedItem.id, !e.shiftKey);
       } else if (e.key === "Tab" && selectedItem) {
         e.preventDefault();
         if (selectedItem.category !== "image" && selectedItem.category !== "files") {
@@ -254,6 +310,8 @@ export default function App() {
       } else if (e.key === "Delete" && selectedItem && searchValue.length === 0) {
         // While text is in the search box, Delete edits the text instead.
         e.preventDefault();
+        // A held key must not delete one item after another.
+        if (e.repeat) return;
         const neighbour =
           visibleItems[selectedIndex + 1] ?? visibleItems[selectedIndex - 1];
         // A pinned item asks first, so the selection stays on it until then.
@@ -282,6 +340,11 @@ export default function App() {
     pasteItem,
     deleteItem,
     hideWindow,
+    editing,
+    closeEditor,
+    undoDelete,
+    loadMore,
+    pasteWhenLoaded,
   ]);
 
   // ------------------------------------------------------------ card handlers
@@ -306,11 +369,9 @@ export default function App() {
   const handleScroll = (e: UIEvent<HTMLDivElement>) => {
     const el = e.currentTarget;
     if (el.scrollTop + el.clientHeight >= el.scrollHeight - 200) {
-      setVisibleCount((v) => Math.min(v + PAGE_SIZE, Math.max(PAGE_SIZE, visibleItems.length)));
+      void loadMore();
     }
   };
-
-  const shown = visibleItems.slice(0, visibleCount);
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/95 dark:bg-[#09090B]/95 shadow-2xl">
@@ -340,11 +401,18 @@ export default function App() {
           className="flex items-center justify-center gap-2 bg-rose-500/15 px-3 py-1 text-[11px] font-medium text-rose-400 hover:bg-rose-500/25"
         >
           <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-          <span>{t("historyUnreadable")}</span>
+          <span>
+            {t(
+              historyUnreadable === "no-backup"
+                ? "historyUnreadableNoBackup"
+                : "historyUnreadable"
+            )}
+          </span>
         </button>
       )}
 
       <div
+        ref={listRef}
         className="flex-1 space-y-1 overflow-y-auto p-3"
         onScroll={handleScroll}
       >
@@ -365,7 +433,7 @@ export default function App() {
             <p className="mt-1 text-xs text-zinc-500">{t("emptyHint")}</p>
           </div>
         ) : (
-          shown.map((item) => (
+          visibleItems.map((item) => (
             <ClipboardCard
               key={item.id}
               item={item}
@@ -380,12 +448,15 @@ export default function App() {
         )}
       </div>
 
+      <UndoBar />
+
       {/* Footer Keyboard Hints */}
       <div className="flex items-center justify-between border-t border-zinc-200 dark:border-zinc-800/80 px-4 py-2 text-[11px] text-zinc-500">
         <div className="flex items-center gap-3">
           <span>↑↓ {t("shortcuts.navigate")}</span>
           <span>↵ {t("shortcuts.paste")}</span>
           <span>Tab {t("shortcuts.actions")}</span>
+          <span>Ctrl+E {t("shortcuts.edit")}</span>
           <span>Esc {t("shortcuts.close")}</span>
         </div>
         <span className="font-mono text-[10px] text-emerald-500/80">
@@ -394,7 +465,7 @@ export default function App() {
       </div>
 
       {toastMessage && (
-        <div className="fixed bottom-12 left-1/2 -translate-x-1/2 z-50 max-w-[90%] truncate rounded-full bg-emerald-500 px-4 py-1.5 text-xs font-semibold text-zinc-950 shadow-lg">
+        <div className="fixed bottom-12 left-1/2 -translate-x-1/2 z-[60] max-w-[90%] truncate rounded-full bg-emerald-500 px-4 py-1.5 text-xs font-semibold text-zinc-950 shadow-lg">
           {toastMessage}
         </div>
       )}
@@ -412,6 +483,7 @@ export default function App() {
       )}
 
       {isSettingsOpen && <SettingsModal />}
+      <EditDialog />
       <ConfirmDialog />
     </div>
   );

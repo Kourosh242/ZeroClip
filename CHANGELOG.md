@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.8.0] - 2026-12-26
+
+> 64 unit tests. Manual desktop checks are in §16 of
+> [`docs/TESTING.md`](./docs/TESTING.md).
+
+### Added
+
+- Password-protected backup (`.zcbackup`, Argon2id + AES-256-GCM): export all or pinned
+  items, import merges without overwriting. One-time codes are never exported.
+- Edit a text before pasting (`Ctrl+E`, right-click, Quick Actions). The original stays.
+- Quick Actions: number to Persian words, text cleanup.
+- Undo delete for 30 seconds (`Ctrl+Z`). Deleted items wait in memory only, so quitting
+  removes them for good. Clear History and Panic Wipe cannot be undone.
+- Dangerous-command badge and a confirmation before pasting such a text.
+- Screen-share mode: blurs card numbers, one-time codes, JSON/JWT items and images.
+- Open-link button (http/https only), Colors and JSON/JWT filters.
+- Source code and creator links under About.
+
 ## [1.7.0] - 2026-12-24
 
 > 54 unit tests. Desktop behaviour is covered by §15 of

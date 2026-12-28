@@ -10,12 +10,12 @@
 ; ---------------------------------------------------------------------------
 !macro NSIS_HOOK_PREINSTALL
   ; Gracefully close any running ZeroClip.exe before installing/updating.
-  nsExec::ExecToLog 'taskkill /F /IM ZeroClip.exe /T'
+  nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /IM ZeroClip.exe /T'
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
   ; Close running ZeroClip.exe before uninstalling
-  nsExec::ExecToLog 'taskkill /F /IM ZeroClip.exe /T'
+  nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /IM ZeroClip.exe /T'
   ; The NSIS template behind this hook already removes the autostart value
   ; (HKCU\...\Run\${PRODUCTNAME}) when the uninstaller runs outside `/UPDATE`.
 !macroend

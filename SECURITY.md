@@ -26,5 +26,6 @@
 - **Secure deletion:** `PRAGMA secure_delete`, WAL checkpoint and `VACUUM` on wipe.
 - **Known limitations:** the key and decrypted data exist in process memory while the app is running, and not every temporary copy of decrypted text is zeroized. ZeroClip does **not** defend against malware running as the same Windows user.
 - **Update-signing key:** the minisign private key lives only in two repository secrets plus one offline backup. Losing it blocks signing future updates (it is not a disclosure).
-- **v1.7.0 verification status:** CI on Windows compiles and unit-tests the code, but runtime behaviour (clipboard, hotkey, installer, updater) must be checked manually with [`docs/TESTING.md`](./docs/TESTING.md).
+- **Backups:** `.zcbackup` files use Argon2id and AES-256-GCM; their strength depends on the password. One-time codes are never exported.
+- **v1.8.0 verification status:** CI on Windows compiles and unit-tests the code, but runtime behaviour (clipboard, hotkey, installer, updater) must be checked manually with [`docs/TESTING.md`](./docs/TESTING.md).
 - **Reporting Vulnerabilities:** please report security issues privately via GitHub Security Advisories.

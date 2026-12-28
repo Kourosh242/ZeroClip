@@ -26,6 +26,20 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # the branch check below needs the history
+
+      # A tag can point at any commit, including one nobody reviewed.
+      - name: Tagged commit must be on the default branch
+        shell: bash
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          git merge-base --is-ancestor HEAD "origin/$DEFAULT_BRANCH" || {
+            echo "::error::$GITHUB_REF_NAME is not on $DEFAULT_BRANCH; refusing to publish."
+            exit 1
+          }
 
       - name: Tag must match package.json, Cargo.toml and tauri.conf.json
         shell: bash
@@ -53,6 +67,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -61,7 +77,9 @@ jobs:
           cache: npm
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
 
       - name: Rust Cache
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -76,6 +94,9 @@ jobs:
 
       - name: Cargo check, clippy & tests
         working-directory: src-tauri
+        # bash stops at the first failure; the default PowerShell would only
+        # report the exit code of the last command.
+        shell: bash
         run: |
           cargo check --all-targets --locked
           cargo clippy --all-targets --locked
@@ -85,6 +106,9 @@ jobs:
     needs: [verify-tag, check]
     # Defense in depth on top of the tag-only trigger above.
     if: startsWith(github.ref, 'refs/tags/v')
+    # Lets the repository require a manual approval before the signing key is
+    # used: Settings > Environments > release > Required reviewers.
+    environment: release
     permissions:
       contents: write
     strategy:
@@ -103,12 +127,13 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
-          cache: npm
 
       # Dependencies first, from the lockfile. The signing probe below runs
       # the CLI that package-lock.json pinned (`npx --no-install`), never a
@@ -137,14 +162,13 @@ jobs:
           echo "Signing key and password match."
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
 
-      - name: Rust Cache
-        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: src-tauri
+      # No dependency or build caches in this job: what gets signed is built
+      # only from the lockfiles.
 
       # `tauri build` runs `npm run build` itself (beforeBuildCommand).
 
@@ -160,6 +184,7 @@ jobs:
             {
               echo "body<<ZEROCLIP_EOF"
               cat "$FILE"
+              echo
               echo "ZEROCLIP_EOF"
             } >> "$GITHUB_OUTPUT"
             echo "Using $FILE"
@@ -204,6 +229,8 @@ jobs:
       contents: write # only to promote the verified pre-release
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: latest.json must contain both architectures, signed by our key, at working v* URLs
         shell: bash
@@ -216,10 +243,11 @@ jobs:
           TAG_VERSION="${TAG#v}"
           echo "checking $TAG"
           gh release download "$TAG" --repo "$REPO" --pattern latest.json --dir feed
-          cat > check_feed.py <<PYEOF
-          import base64, json, sys, urllib.request
+          export TAG_VERSION
+          cat > check_feed.py <<'PYEOF'
+          import base64, json, os, sys, urllib.request
 
-          expected_version = "$TAG_VERSION"
+          expected_version = os.environ["TAG_VERSION"]
           feed = json.load(open("feed/latest.json"))
           conf = json.load(open("src-tauri/tauri.conf.json"))
           pubkey_raw = base64.b64decode(conf["plugins"]["updater"]["pubkey"])

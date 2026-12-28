@@ -33,6 +33,41 @@ pub fn to_persian_digits(input: &str) -> String {
         .collect()
 }
 
+/// Adjectives that follow "می" when it means wine.
+const WINE_AFTER: [&str; 18] = [
+    "کهنه",
+    "دیرینه",
+    "مغانه",
+    "شبانه",
+    "دوساله",
+    "ده‌ساله",
+    "ارغوانی",
+    "صبوحی",
+    "گلگون",
+    "روشن",
+    "ناب",
+    "انگوری",
+    "پخته",
+    "خسروانی",
+    "دوشین",
+    "دوشینه",
+    "رنگین",
+    "لعلگون",
+];
+/// Vessels and words that precede it.
+const WINE_BEFORE: [&str; 10] = [
+    "جام",
+    "لیوان",
+    "پیاله",
+    "ساغر",
+    "خم",
+    "سبو",
+    "شیشه",
+    "مست",
+    "بوی",
+    "باده",
+];
+
 pub fn fix_persian_text(input: &str) -> String {
     let mut s = input
         .replace('ي', "ی")
@@ -47,11 +82,17 @@ pub fn fix_persian_text(input: &str) -> String {
     // Fix common ZWNJ prefixes/suffixes
     let zwnj = "\u{200C}";
     let mi_re = Regex::new(r"(^|\s)(ن?می)[ \t]+([^\s]+)").unwrap();
-    // "می" is also a word (wine): join only when the next word ends like a verb.
+    // "می" is also a word (wine): join only when the next word ends like a verb and
+    // neither neighbour points at the drink. "نمی" has no such second meaning.
+    let text = s.clone();
     s = mi_re
-        .replace_all(&s, |c: &regex::Captures| {
+        .replace_all(&text, |c: &regex::Captures| {
             let next = c[3].trim_end_matches(['.', '،', '؛', ':', '!', '؟', '?', ',', ')', '»']);
-            if next.ends_with(['م', 'ی', 'د', 'ت', 'ه', 'ن']) {
+            let before = c.get(0).map_or(0, |m| m.start());
+            let previous = text[..before].split_whitespace().next_back().unwrap_or("");
+            let wine =
+                &c[2] == "می" && (WINE_AFTER.contains(&next) || WINE_BEFORE.contains(&previous));
+            if !wine && next.ends_with(['م', 'ی', 'د', 'ت', 'ه', 'ن']) {
                 format!("{}{}{}{}", &c[1], &c[2], zwnj, &c[3])
             } else {
                 c[0].to_string()
@@ -65,22 +106,32 @@ pub fn fix_persian_text(input: &str) -> String {
     .unwrap();
     s = ha_re.replace_all(&s, format!("$1{}$2$3", zwnj)).to_string();
 
-    s.trim().to_string()
+    // Blank lines around the text go; the first line keeps its indentation.
+    let first = s.len() - s.trim_start().len();
+    let line_start = s[..first].rfind('\n').map_or(0, |i| i + 1);
+    s[line_start..].trim_end().to_string()
 }
 
 /// Folds the differences a Persian user does not see as different: Arabic vs
 /// Persian yeh/kaf, Persian vs Latin digits, ZWNJ, short vowels, letter case.
+fn ascii_digit(c: char, zero: char) -> char {
+    char::from(b'0' + (u32::from(c) - u32::from(zero)) as u8)
+}
+
 pub fn normalize_for_search(input: &str) -> String {
-    crate::classifier::normalize_persian_digits(input)
-        .to_lowercase()
-        .chars()
-        .filter(|c| !matches!(c, '\u{200C}' | '\u{0640}' | '\u{064B}'..='\u{0652}'))
-        .map(|c| match c {
-            'ي' | 'ى' => 'ی',
-            'ك' => 'ک',
-            _ => c,
-        })
-        .collect()
+    let mut out = String::with_capacity(input.len());
+    for c in input.chars() {
+        match c {
+            '\u{200C}' | '\u{0640}' | '\u{064B}'..='\u{0652}' => {}
+            'ي' | 'ى' => out.push('ی'),
+            'ك' => out.push('ک'),
+            '۰'..='۹' => out.push(ascii_digit(c, '۰')),
+            '٠'..='٩' => out.push(ascii_digit(c, '٠')),
+            c if c.is_ascii() => out.push(c.to_ascii_lowercase()),
+            c => out.extend(c.to_lowercase()),
+        }
+    }
+    out
 }
 
 pub fn fix_keyboard_layout(input: &str) -> String {
@@ -103,7 +154,8 @@ pub fn fix_keyboard_layout(input: &str) -> String {
     // entries, so a Persian sentence containing ASCII punctuation was rewritten
     // into junk on the way back to English ("سلام [۱] دنیا" became
     // "sghl P۱O nkdh"). ASCII punctuation that exists on both layouts is passed
-    // through untouched in both directions.
+    // through untouched in both directions. The exception is `[` / `]` typed as
+    // part of a word: those keys are `ج` and `چ` (see `bracket_letters`).
     const KEEP_AS_IS: [char; 24] = [
         '[', ']', '{', '}', '(', ')', '<', '>', ':', '"', '|', '?', '!', '@', '#', '$',
         '%', '^', '&', '*', '+', '=', '~', '`',
@@ -124,9 +176,14 @@ pub fn fix_keyboard_layout(input: &str) -> String {
         >= input.chars().filter(|c| !c.is_ascii() && !c.is_whitespace()).count();
 
     if is_mostly_ascii {
+        let letters_at = bracket_letters(input);
         input
             .chars()
-            .map(|c| {
+            .enumerate()
+            .map(|(i, c)| {
+                if letters_at.contains(&i) {
+                    return if c == '[' { 'ج' } else { 'چ' };
+                }
                 if KEEP_AS_IS.contains(&c) {
                     return c;
                 }
@@ -154,6 +211,51 @@ pub fn fix_keyboard_layout(input: &str) -> String {
     }
 }
 
+/// Positions (in chars) of the `[` / `]` that are really `ج` / `چ`: they touch a
+/// letter key. Real brackets stay: around digits or other non-letters ("[1]",
+/// "a[0]"), or wrapping a whole word ("[note]").
+fn bracket_letters(input: &str) -> Vec<usize> {
+    let chars: Vec<char> = input.chars().collect();
+    let is_key = |c: char| c.is_ascii_alphabetic() || matches!(c, ';' | '\'' | ',');
+    let mut keep = vec![false; chars.len()];
+    let mut start = 0;
+    for end in 0..=chars.len() {
+        if end < chars.len() && !chars[end].is_whitespace() {
+            continue;
+        }
+        let word = &chars[start..end];
+        if word.len() > 1 && word[0] == '[' && word[word.len() - 1] == ']' {
+            keep[start] = true;
+            keep[end - 1] = true;
+        }
+        let mut open = None;
+        for (offset, &c) in word.iter().enumerate() {
+            if c == '[' {
+                open = Some(offset);
+            } else if c == ']' {
+                if let Some(from) = open.take() {
+                    if !word[from + 1..offset]
+                        .iter()
+                        .any(|c| c.is_ascii_alphabetic())
+                    {
+                        keep[start + from] = true;
+                        keep[start + offset] = true;
+                    }
+                }
+            }
+        }
+        start = end + 1;
+    }
+    (0..chars.len())
+        .filter(|&i| {
+            matches!(chars[i], '[' | ']')
+                && !keep[i]
+                && ((i > 0 && is_key(chars[i - 1]))
+                    || chars.get(i + 1).copied().is_some_and(is_key))
+        })
+        .collect()
+}
+
 const JSON_MAX_DEPTH: usize = 256;
 
 /// Re-indents (or minifies) JSON by moving whitespace only. Numbers, strings and
@@ -176,6 +278,10 @@ fn reformat_json(input: &str, pretty: bool) -> Result<String, String> {
     let mut escaped = false;
     let mut chars = src.chars().peekable();
     while let Some(c) = chars.next() {
+        // Indentation can make the output many times larger than the input.
+        if out.len() > crate::rules::MAX_TEXT_BYTES {
+            return Err("The result is too large".to_string());
+        }
         if in_string {
             out.push(c);
             if escaped {
@@ -363,6 +469,8 @@ mod keyboard_tests {
     fn mi_is_joined_only_before_a_verb() {
         assert_eq!(fix_persian_text("جام می ناب"), "جام می ناب");
         assert_eq!(fix_persian_text("نمی دانم."), "نمی\u{200C}دانم.");
+        assert_eq!(fix_persian_text("\n  \n    متن\n    دوم  \n"), "    متن\n    دوم");
+        assert_eq!(normalize_for_search("ABC ۱۲٣ كي\u{200C}ـ"), "abc 123 کی");
     }
 
     #[test]
@@ -376,5 +484,43 @@ mod keyboard_tests {
     #[test]
     fn search_folds_arabic_letters_and_digits() {
         assert_eq!(normalize_for_search("شماره ۱۲۳ علي ك"), normalize_for_search("شماره 123 علی ک"));
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    #[test]
+    fn prettify_stops_before_the_output_explodes() {
+        let values = "1,".repeat(100_000);
+        let src = format!("{}{values}1{}", "[".repeat(127), "]".repeat(127));
+        assert_eq!(
+            super::json_prettify(&src).unwrap_err(),
+            "The result is too large"
+        );
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+
+    #[test]
+    fn brackets_inside_words_are_jim_and_che() {
+        assert_eq!(fix_keyboard_layout("]hd"), "چای");
+        assert_eq!(fix_keyboard_layout("[hk"), "جان");
+        assert_eq!(fix_keyboard_layout("fc ;["), "بز کج");
+        assert_eq!(fix_keyboard_layout("[hd ]i"), "جای چه");
+        // Real brackets stay.
+        assert_eq!(fix_keyboard_layout("[1] a[0] [sghl]"), "[1] ش[0] [سلام]");
+        assert_eq!(fix_keyboard_layout("چای"), "]hd");
+    }
+
+    #[test]
+    fn wine_is_not_joined_as_a_verb_prefix() {
+        assert_eq!(fix_persian_text("یک لیوان می کهنه"), "یک لیوان می کهنه");
+        assert_eq!(fix_persian_text("جام می ناب"), "جام می ناب");
+        assert_eq!(fix_persian_text("من می روم"), "من می\u{200c}روم");
+        assert_eq!(fix_persian_text("او می شه"), "او می\u{200c}شه");
+        assert_eq!(fix_persian_text("نمی کنم"), "نمی\u{200c}کنم");
     }
 }

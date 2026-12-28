@@ -9,6 +9,56 @@ pub const MAX_TEXT_BYTES: usize = 2 * 1024 * 1024;
 /// Upper bound of one list response (the largest allowed `max_history`).
 pub const MAX_LIST_ITEMS: usize = 20_000;
 
+/// `KeePass`, `keepass.exe` and `KeePass.EXE` all name the same program.
+pub fn is_excluded_app(process: &str, excluded: &[String]) -> bool {
+    fn stem(name: &str) -> String {
+        let lower = name.trim().to_lowercase();
+        lower.strip_suffix(".exe").unwrap_or(&lower).to_string()
+    }
+    let process = stem(process);
+    !process.is_empty() && excluded.iter().any(|entry| stem(entry) == process)
+}
+
+/// True when a NUL-terminated UTF-16 text surely exceeds `max_utf8` bytes of
+/// UTF-8 (which never needs fewer bytes than UTF-16 needs units).
+pub fn utf16_exceeds(bytes: &[u8], max_utf8: usize) -> bool {
+    bytes
+        .chunks_exact(2)
+        .take(max_utf8.saturating_add(1))
+        .take_while(|unit| unit != &[0u8, 0])
+        .count()
+        > max_utf8
+}
+
+/// RGBA size of a clipboard bitmap, read from its BITMAPINFOHEADER (or later).
+pub fn dib_rgba_bytes(header: &[u8]) -> Option<u64> {
+    let size = u32::from_le_bytes(header.get(0..4)?.try_into().ok()?);
+    if size < 40 {
+        return None;
+    }
+    let width = i32::from_le_bytes(header.get(4..8)?.try_into().ok()?);
+    let height = i32::from_le_bytes(header.get(8..12)?.try_into().ok()?);
+    Some(
+        u64::from(width.unsigned_abs())
+            .saturating_mul(u64::from(height.unsigned_abs()))
+            .saturating_mul(4),
+    )
+}
+
+/// RGBA size of a PNG, read from its IHDR chunk.
+pub fn png_rgba_bytes(data: &[u8]) -> Option<u64> {
+    if !data.starts_with(b"\x89PNG\r\n\x1a\n") || data.get(12..16)? != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes(data.get(16..20)?.try_into().ok()?);
+    let height = u32::from_be_bytes(data.get(20..24)?.try_into().ok()?);
+    Some(
+        u64::from(width)
+            .saturating_mul(u64::from(height))
+            .saturating_mul(4),
+    )
+}
+
 /// A global hotkey must not take over ordinary typing or editing shortcuts.
 ///
 /// Accepted: anything with Alt or Win, Ctrl+Shift+key, and Ctrl+F-key / Ctrl+Space.
@@ -84,6 +134,14 @@ pub fn should_hide_on_tray_click(
     visible && !minimized && (focused || ms_since_blur < 500)
 }
 
+/// `C:\...` only: no UNC share, device path or relative path.
+pub fn is_local_drive_path(path: &str) -> bool {
+    matches!(
+        path.as_bytes(),
+        [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic()
+    )
+}
+
 /// Writes `data` to `dir/stem.ext`, or `stem_2.ext`, ... without ever overwriting.
 pub fn write_unique(dir: &Path, stem: &str, ext: &str, data: &[u8]) -> std::io::Result<PathBuf> {
     for n in 1..1000u32 {
@@ -147,5 +205,35 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(std::fs::read(a).unwrap(), b"one");
         std::fs::remove_dir_all(dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn excluded_apps_match_with_or_without_the_extension() {
+        let list = vec!["keepass".to_string(), "Bitwarden.exe".to_string()];
+        assert!(is_excluded_app("KeePass.exe", &list));
+        assert!(is_excluded_app("bitwarden.EXE", &list));
+        assert!(!is_excluded_app("KeePassXC.exe", &list));
+        assert!(!is_excluded_app("", &[String::new()]));
+    }
+
+    #[test]
+    fn oversized_clipboard_data_is_seen_from_its_header() {
+        let text: Vec<u8> = "abcd\0zz".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert!(utf16_exceeds(&text, 3));
+        assert!(!utf16_exceeds(&text, 4));
+        let mut dib = [0u8; 12];
+        dib[0] = 40;
+        dib[4..8].copy_from_slice(&8000i32.to_le_bytes());
+        dib[8..12].copy_from_slice(&(-6000i32).to_le_bytes());
+        assert_eq!(dib_rgba_bytes(&dib), Some(192_000_000));
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        png.extend(100u32.to_be_bytes());
+        png.extend(50u32.to_be_bytes());
+        assert_eq!(png_rgba_bytes(&png), Some(20_000));
     }
 }

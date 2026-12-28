@@ -7,6 +7,7 @@
 //! strictly newer than the running version.
 
 use serde::Serialize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_updater::{Update, UpdaterExt};
@@ -159,6 +160,23 @@ pub async fn check_for_updates_smart(
     Ok(result)
 }
 
+static DOWNLOADING: AtomicBool = AtomicBool::new(false);
+
+/// Frees the download slot however the download ends.
+struct DownloadSlot;
+
+impl DownloadSlot {
+    fn take() -> Option<Self> {
+        (!DOWNLOADING.swap(true, Ordering::SeqCst)).then_some(Self)
+    }
+}
+
+impl Drop for DownloadSlot {
+    fn drop(&mut self) {
+        DOWNLOADING.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Downloads, **verifies the signature**, then runs the installer (the app exits).
 ///
 /// If the in-memory pending update is gone (the WebView was reloaded, the app was
@@ -170,6 +188,10 @@ pub async fn download_and_install_update(
     app: AppHandle,
     pending: State<'_, PendingUpdate>,
 ) -> Result<(), String> {
+    // Closing Settings hides the progress, not the download.
+    let Some(_slot) = DownloadSlot::take() else {
+        return Err("An update is already being downloaded".to_string());
+    };
     let update = {
         let mut g = pending.0.lock().unwrap_or_else(|e| e.into_inner());
         g.take()

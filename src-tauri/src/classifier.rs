@@ -202,14 +202,52 @@ const OTP_MAX_CHARS: usize = 300;
 /// How far (in characters) the number may be from the word that names it.
 const OTP_NEAR: usize = 40;
 
+/// Wording that names a code. A number near it is a one-time code unless the
+/// text says it is something else (see `is_other_number`).
+const STRONG_OTP: [&str; 27] = [
+    "otp", "passcode", "one time password", "one time code", "verification code",
+    "security code", "login code", "confirmation code", "authentication code",
+    "auth code", "کد تایید", "کد تأیید", "کد تائید", "کد ورود", "کد فعال سازی",
+    "کد فعالسازی", "کد احراز", "کد امنیتی", "رمز پویا", "رمز دوم", "رمز یکبار",
+    "رمز یک بار", "کد یکبار", "کد یک بار", "رمز ورود", "رمز موقت", "کد دوم",
+];
+/// Everyday words ("order code", "exit code", "email verification"): they count
+/// only when they name the number directly. A false match deletes the text.
+const WEAK_OTP: [&str; 8] = [
+    "code", "pin", "کد", "پین", "رمز", "verification", "2fa", "one-time",
+];
+
+/// "invoice 45213", "پلاک 4521", "150000 toman": the number is named by the
+/// word before it, or is an amount, so nearby code wording does not make it one.
+fn is_other_number(lower: &[char], start: usize, end: usize) -> bool {
+    const NOUNS: [&str; 34] = [
+        "invoice", "order", "ticket", "price", "cost", "amount", "call", "phone", "tel",
+        "plate", "room", "line", "build", "case", "ref", "reference", "account", "tracking",
+        "flight", "extension", "سفارش", "فاکتور", "تیکت", "قیمت", "مبلغ", "هزینه", "پلاک",
+        "پیگیری", "رهگیری", "واحد", "اتاق", "تماس", "تلفن", "طبقه",
+    ];
+    const CURRENCIES: [&str; 8] = [
+        "toman", "تومان", "تومن", "ریال", "rial", "irr", "usd", "dollars",
+    ];
+    fn bare(word: &str) -> &str {
+        word.trim_matches(|c: char| !c.is_alphanumeric())
+    }
+    let before: String = lower[..start].iter().collect();
+    let after: String = lower[end..].iter().collect();
+    let previous = before.split_whitespace().map(bare).rfind(|w| !w.is_empty());
+    let next = after.split_whitespace().map(bare).find(|w| !w.is_empty());
+    previous.is_some_and(|w| NOUNS.contains(&w)) || next.is_some_and(|w| CURRENCIES.contains(&w))
+}
+
+struct Marker {
+    start: usize,
+    end: usize,
+    strong: bool,
+}
+
 /// Character ranges of OTP wording, matched as whole words only: `pin` must not
 /// match `shopping`, and `کد` must not match `کدام`.
-fn otp_marker_spans(lower: &[char]) -> Vec<(usize, usize)> {
-    // "تایید", "یکبار" or "verify" alone are everyday words; real messages that
-    // use them also say "کد" / "رمز" / "code".
-    const MARKERS: [&str; 9] = [
-        "otp", "code", "passcode", "pin", "verification", "one-time", "رمز", "کد", "پین",
-    ];
+fn otp_marker_spans(lower: &[char]) -> Vec<Marker> {
     // Numbers called a "code" that are not secrets.
     const NOT_SECRET: [&str; 10] = [
         "کد پستی", "کدپستی", "کد ملی", "کد پیگیری", "کد رهگیری", "postal code",
@@ -227,7 +265,11 @@ fn otp_marker_spans(lower: &[char]) -> Vec<(usize, usize)> {
         }
     }
     let mut spans = Vec::new();
-    for marker in MARKERS {
+    let wordings = STRONG_OTP
+        .iter()
+        .map(|m| (*m, true))
+        .chain(WEAK_OTP.iter().map(|m| (*m, false)));
+    for (marker, strong) in wordings {
         let m: Vec<char> = marker.chars().collect();
         for start in 0..text.len().saturating_sub(m.len() - 1) {
             let end = start + m.len();
@@ -237,7 +279,7 @@ fn otp_marker_spans(lower: &[char]) -> Vec<(usize, usize)> {
             let free_before = start == 0 || !text[start - 1].is_alphabetic();
             let free_after = end == text.len() || !text[end].is_alphabetic();
             if free_before && free_after {
-                spans.push((start, end));
+                spans.push(Marker { start, end, strong });
             }
         }
     }
@@ -248,19 +290,52 @@ fn looks_like_year(run: &str) -> bool {
     run.len() == 4 && run.parse::<u32>().is_ok_and(|y| (1900..=2100).contains(&y))
 }
 
-/// "code is 2041", "کد: 2041", "2041 is your code": nothing but punctuation and
-/// linking words between the wording and the number. "code of conduct 2025" is not.
-fn directly_names(lower: &[char], (a, b): (usize, usize), start: usize, end: usize) -> bool {
-    let gap: String = if b <= start {
-        lower[b..start].iter().collect()
-    } else if end <= a {
-        lower[end..a].iter().collect()
-    } else {
-        return false;
-    };
-    gap.split(|c: char| c.is_whitespace() || ":：=-".contains(c))
+fn gap_words(lower: &[char], from: usize, to: usize) -> Vec<String> {
+    lower[from..to]
+        .iter()
+        .collect::<String>()
+        .split(|c: char| c.is_whitespace() || ":：=-".contains(c))
         .filter(|w| !w.is_empty())
-        .all(|w| matches!(w, "is" | "your" | "است"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// "code is 2041", "کد: 2041", "2041 is your code": nothing but punctuation and
+/// linking words between the wording and the number. "code of conduct 2025",
+/// "کد سفارش 845213" and "exit code 1005" are not.
+fn directly_names(lower: &[char], marker: &Marker, start: usize, end: usize) -> bool {
+    let link = |w: &String| matches!(w.as_str(), "is" | "your" | "است" | "شما");
+    if end <= marker.start {
+        // Number first: a verb has to join them ("4521 کد کالا" is not a code).
+        let words = gap_words(lower, end, marker.start);
+        let has_verb = words.iter().any(|w| w == "is" || w == "است");
+        let google_style =
+            words.len() <= 4 && words.first().is_some_and(|w| w == "is") && words.get(1).is_some_and(|w| w == "your");
+        return has_verb && (google_style || words.iter().all(link));
+    }
+    if marker.end > start || !gap_words(lower, marker.end, start).iter().all(link) {
+        return false;
+    }
+    if !lower[marker.start].is_ascii() {
+        return true;
+    }
+    // English qualifies in front: "product code", "source code", "exit code".
+    let before: String = lower[..marker.start].iter().collect();
+    let words: Vec<&str> = before
+        .rsplit('\n')
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
+        .filter(|w| !w.is_empty())
+        .collect();
+    match words.last() {
+        None => true,
+        Some(&last) => {
+            matches!(last, "your" | "the" | "my" | "a" | "is" | "pin" | "this")
+                || words.iter().rev().take(3).any(|w| *w == "your")
+        }
+    }
 }
 
 /// A real one-time code is never a year on its own or (without OTP wording) a
@@ -276,12 +351,13 @@ fn is_code_shaped(run: &str, near_marker: bool) -> bool {
     near_marker || !is_round
 }
 
-/// A bare 6-8 digit number, or a 4-8 digit number right next to OTP wording in a
-/// short message.
+/// A bare 6 digit number, or a 4-8 digit number right next to OTP wording in a
+/// short message. Longer or shorter bare numbers are phone, order or account
+/// numbers far more often than codes, and a false match deletes the text.
 fn looks_like_otp(trimmed: &str, is_code: bool) -> bool {
     let normalized = normalize_persian_digits(trimmed);
     if !normalized.is_empty() && normalized.chars().all(|c| c.is_ascii_digit()) {
-        return normalized.len() >= 6 && is_code_shaped(&normalized, false);
+        return normalized.len() == 6 && is_code_shaped(&normalized, false);
     }
     if is_code || normalized.chars().count() > OTP_MAX_CHARS {
         return false;
@@ -290,7 +366,13 @@ fn looks_like_otp(trimmed: &str, is_code: bool) -> bool {
     let lower: Vec<char> = normalized
         .to_lowercase()
         .chars()
-        .filter(|c| !('\u{064B}'..='\u{0652}').contains(c))
+        .filter(|c| !('\u{064B}'..='\u{0655}').contains(c))
+        .map(|c| match c {
+            '\u{200C}' => ' ',
+            'ي' => 'ی',
+            'ك' => 'ک',
+            _ => c,
+        })
         .collect();
     let markers = otp_marker_spans(&lower);
     if markers.is_empty() {
@@ -307,12 +389,13 @@ fn looks_like_otp(trimmed: &str, is_code: bool) -> bool {
             i += 1;
         }
         let run: String = lower[start..i].iter().collect();
-        let near = markers.iter().any(|&(a, b)| {
-            if looks_like_year(&run) {
-                directly_names(&lower, (a, b), start, i)
-            } else {
-                start.saturating_sub(b) <= OTP_NEAR && a.saturating_sub(i) <= OTP_NEAR
-            }
+        let near = markers.iter().any(|m| {
+            directly_names(&lower, m, start, i)
+                || (m.strong
+                    && !looks_like_year(&run)
+                    && start.saturating_sub(m.end) <= OTP_NEAR
+                    && m.start.saturating_sub(i) <= OTP_NEAR
+                    && !is_other_number(&lower, start, i))
         });
         if near && is_code_shaped(&run, true) {
             return true;
@@ -337,8 +420,108 @@ fn looks_like_code(trimmed: &str) -> bool {
             >= 2
 }
 
+/// Metadata of a text that is itself a key or a password.
+pub const SECRET_META: &str = r#"{"kind":"secret"}"#;
+
+#[derive(Debug, PartialEq, Eq)]
+enum Secret {
+    /// The text is the secret: it burns like a one-time code.
+    Whole,
+    /// A secret sits inside a longer text: blurred and kept out of the Windows
+    /// clipboard history, but never deleted.
+    Inside,
+}
+
+/// Only well-known key formats and clearly labelled passwords. A random password
+/// with no label cannot be told apart from ordinary text.
+fn detect_secret(trimmed: &str) -> Option<Secret> {
+    static R: OnceLock<(Regex, Regex, Regex)> = OnceLock::new();
+    let (token, prefix, label) = R.get_or_init(|| {
+        (
+            Regex::new(r"(?:^|[^A-Za-z0-9_-])(sk-[A-Za-z0-9_-]{20,}|(?:sk|rk)_live_[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{50,}|glpat-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|xox[abprs]-[A-Za-z0-9-]{10,}|npm_[A-Za-z0-9]{36}|hf_[A-Za-z0-9]{30,}|gsk_[A-Za-z0-9]{40,})").unwrap(),
+            Regex::new(r#"^(?:(?i:bearer)\s+|[A-Za-z0-9_ ]{0,60}[:=]\s*["']?)?$"#).unwrap(),
+            Regex::new(r#"^(?i:password|passwd|passphrase|رمز عبور|گذرواژه|پسورد|کلمه عبور|رمز)\s*[:：=]\s*["']?([^\s"'()]{4,128})["']?;?$"#).unwrap(),
+        )
+    });
+
+    let pem = trimmed.contains("-----BEGIN ") && trimmed.contains("PRIVATE KEY-----");
+    if pem && trimmed.starts_with("-----BEGIN ") && trimmed.ends_with("-----") {
+        return Some(Secret::Whole);
+    }
+
+    if !trimmed.contains('\n') {
+        if let Some(value) = label.captures(trimmed).and_then(|c| c.get(1)) {
+            let v = value.as_str();
+            let has = |f: fn(char) -> bool| v.chars().any(f);
+            let digit = has(|c| c.is_numeric());
+            let mixed = v.len() >= 8
+                && has(|c| c.is_ascii_uppercase())
+                && has(|c| c.is_ascii_lowercase())
+                && has(|c| c.is_ascii_punctuation());
+            let path = v.starts_with('/') || v.starts_with('~') || v.contains('\\');
+            if (digit || mixed) && !path {
+                // Burning deletes the text for good, so only an unmistakable
+                // password does. `password = input1` is kept, but protected.
+                let classes = [
+                    has(|c| c.is_lowercase()),
+                    has(|c| c.is_uppercase()),
+                    digit,
+                    has(|c| !c.is_alphanumeric()),
+                ]
+                .into_iter()
+                .filter(|present| *present)
+                .count();
+                let numeric_only = v.chars().all(|c| c.is_numeric());
+                return Some(if numeric_only || (v.len() >= 8 && classes >= 3) {
+                    Secret::Whole
+                } else {
+                    Secret::Inside
+                });
+            }
+        }
+    }
+
+    for found in token.captures_iter(trimmed).filter_map(|c| c.get(1)) {
+        // "sk-" also starts ordinary CSS class names; a real key has digits.
+        if found.as_str().starts_with("sk-") && !found.as_str().chars().any(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let whole = !trimmed.contains('\n')
+            && prefix.is_match(&trimmed[..found.start()])
+            && matches!(&trimmed[found.end()..], "" | "\"" | "'" | ";" | "\";" | "';");
+        return Some(if whole { Secret::Whole } else { Secret::Inside });
+    }
+
+    pem.then_some(Secret::Inside)
+}
+
+/// Adds `"sensitive":true` to the metadata this module produced.
+fn with_sensitive(meta: Option<String>) -> Option<String> {
+    let mut value = meta
+        .and_then(|m| serde_json::from_str::<serde_json::Value>(&m).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    if let Some(object) = value.as_object_mut() {
+        object.insert("sensitive".to_string(), serde_json::Value::Bool(true));
+    }
+    Some(value.to_string())
+}
+
 pub fn classify_text(text: &str) -> (ContentCategory, Option<String>) {
     let trimmed = text.trim();
+    match detect_secret(&normalize_persian_digits(trimmed)) {
+        Some(Secret::Whole) => (
+            ContentCategory::SensitiveOtp,
+            Some(SECRET_META.to_string()),
+        ),
+        Some(Secret::Inside) => {
+            let (category, meta) = classify_shape(trimmed);
+            (category, with_sensitive(meta))
+        }
+        None => classify_shape(trimmed),
+    }
+}
+
+fn classify_shape(trimmed: &str) -> (ContentCategory, Option<String>) {
 
     // 1. Bank Card / Sheba
     if let Some(bank) = detect_bank_card(trimmed) {
@@ -359,7 +542,9 @@ pub fn classify_text(text: &str) -> (ContentCategory, Option<String>) {
     if (trimmed.starts_with('{') && trimmed.ends_with('}'))
         || (trimmed.starts_with('[') && trimmed.ends_with(']'))
     {
-        if serde_json::from_str::<serde_json::Value>(trimmed).is_ok() {
+        // Only the syntax is checked: building a `Value` from untrusted text is
+        // what let a crafted clipboard overflow the stack (RUSTSEC-2026-0650).
+        if serde_json::from_str::<serde::de::IgnoredAny>(trimmed).is_ok() {
             return (ContentCategory::JsonJwt, Some(r#"{"kind":"json"}"#.to_string()));
         }
     }
@@ -447,10 +632,14 @@ mod tests {
             classify_text("Your verification code: 8351").0,
             ContentCategory::SensitiveOtp
         );
-        assert_eq!(classify_text("کد یکبار مصرف: ۴۲۸۱").0, ContentCategory::SensitiveOtp);
-        // 6-8 digits stay automatic: that is the usual OTP shape.
+        assert_eq!(
+            classify_text("کد یکبار مصرف: ۴۲۸۱").0,
+            ContentCategory::SensitiveOtp
+        );
+        // 6 digits stay automatic: that is the usual OTP shape.
         assert_eq!(classify_text("482915").0, ContentCategory::SensitiveOtp);
-        assert_eq!(classify_text("12345678").0, ContentCategory::SensitiveOtp);
+        // 7-8 bare digits are phone numbers far more often than codes.
+        assert_ne!(classify_text("12345678").0, ContentCategory::SensitiveOtp);
         // Numbers inside prose are not burned unless the wording says "code".
         assert_ne!(
             classify_text("Order 482915 was shipped").0,
@@ -506,6 +695,131 @@ mod tests {
             "رمزِ پویا: ۵۸۲۱۷",
         ] {
             assert_eq!(classify_text(t).0, ContentCategory::SensitiveOtp, "{t}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    #[test]
+    fn crafted_json_cannot_overflow_the_monitor_stack() {
+        // RUSTSEC-2026-0650: nesting hidden inside serde_json's private marker.
+        let mut nested = "1".to_string();
+        for _ in 0..60 {
+            let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+                .replace('\\', "\\u005c")
+                .replace('"', "\\u0022");
+            nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+        }
+        // A spawned thread has the same stack size as the clipboard monitor.
+        std::thread::spawn(move || {
+            super::classify_text(&nested);
+        })
+        .join()
+        .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+
+    #[test]
+    fn a_bare_phone_number_is_not_a_code() {
+        for text in ["88776655", "1234567"] {
+            assert_eq!(classify_text(text).0, ContentCategory::Text, "{text}");
+        }
+        assert_eq!(classify_text("482913").0, ContentCategory::SensitiveOtp);
+        assert_eq!(
+            classify_text("رمز پویا: 88776655").0,
+            ContentCategory::SensitiveOtp
+        );
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn a_number_that_is_merely_near_code_wording_is_kept() {
+        for t in [
+            "Email verification for order 84521 is done",
+            "Your verification for invoice 45213 failed",
+            "OTP service price 150000 toman",
+            "برای کد امنیتی درب، پلاک 4521 مراجعه کنید",
+            "2fa setup ticket 77812",
+            "sms verification: call 88776655",
+        ] {
+            assert_ne!(classify_text(t).0, ContentCategory::SensitiveOtp, "{t}");
+        }
+        for t in [
+            "Your verification code for order 84521 is 9137",
+            "Verification: 8351",
+        ] {
+            assert_eq!(classify_text(t).0, ContentCategory::SensitiveOtp, "{t}");
+        }
+    }
+
+    #[test]
+    fn a_weak_labelled_password_is_protected_but_never_burned() {
+        for t in ["password = input1", "password: str2", "password: abc12345"] {
+            let (category, meta) = classify_text(t);
+            assert_ne!(category, ContentCategory::SensitiveOtp, "{t}");
+            assert!(meta.unwrap().contains("\"sensitive\":true"), "{t}");
+        }
+        assert_eq!(classify_text("رمز: 1234").0, ContentCategory::SensitiveOtp);
+    }
+
+    #[test]
+    fn everyday_numbers_with_a_code_word_are_kept() {
+        for t in [
+            "کد محصول: 45821", "کد سفارش شما 845213", "کد پرسنلی: 40213", "کد تخفیف: 5000",
+            "کد درس 1215012", "exit code 1005", "product code 8842", "source code line 4521",
+            "کد اشتراک: 123456", "شماره فاکتور 4521 کد کالا 7788", "Please pin message 4521",
+            "QR code size 1024",
+        ] {
+            assert_ne!(classify_text(t).0, ContentCategory::SensitiveOtp, "{t}");
+        }
+    }
+
+    #[test]
+    fn real_code_messages_are_still_found() {
+        for t in [
+            "code: 4521", "Your Google code is 482913", "PIN: 4821", "PIN code 4821",
+            "کد شما: 45213", "کد تأیید شما: 45213", "کد فعال‌سازی شما 45213",
+            "رمز دوم پویای شما\nرمز: 123456", "G-482913 is your verification code",
+            "482913 is your Acme code",
+        ] {
+            assert_eq!(classify_text(t).0, ContentCategory::SensitiveOtp, "{t}");
+        }
+    }
+
+    #[test]
+    fn keys_and_labelled_passwords_are_secrets() {
+        let body = "a1B2".repeat(10);
+        let github = format!("{}{}", "gh", format!("p_{body}"));
+        let openai = format!("{}{body}", "sk-proj-");
+        for t in [
+            github.clone(),
+            openai.clone(),
+            format!("OPENAI_API_KEY={openai}"),
+            "password: Xy9!kLm2#qP".to_string(),
+            "رمز عبور: Ab12cd34".to_string(),
+        ] {
+            assert_eq!(classify_text(&t).0, ContentCategory::SensitiveOtp, "{t}");
+        }
+        // Inside a longer text: marked, never burned.
+        let (category, meta) = classify_text(&format!("# config\nTOKEN={github}\nDEBUG=1"));
+        assert_ne!(category, ContentCategory::SensitiveOtp);
+        assert!(meta.unwrap().contains("\"sensitive\":true"));
+        for t in [
+            "password: string", "password=os.getenv(\"P1\")", "pwd: /home/u1",
+            "sk-fading-circle-container-wrapper", "Enter your password",
+        ] {
+            let (category, meta) = classify_text(t);
+            assert_ne!(category, ContentCategory::SensitiveOtp, "{t}");
+            assert!(meta.is_none(), "{t}");
         }
     }
 }

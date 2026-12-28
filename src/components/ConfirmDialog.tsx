@@ -1,17 +1,20 @@
 import { useEffect } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
-import { Flame, Trash2 } from "lucide-react";
+import { Flame, Trash2, TriangleAlert } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useClipStore } from "../store/useClipStore";
+import { errorMessage } from "../utils/errors";
 
 /** Confirmation for the destructive actions (no native window.confirm). */
 export function ConfirmDialog() {
   const { t } = useTranslation();
   const kind = useClipStore((s) => s.confirmDialog);
+  const excerpt = useClipStore((s) => s.pendingPaste?.excerpt);
   const setConfirmDialog = useClipStore((s) => s.setConfirmDialog);
   const panicWipe = useClipStore((s) => s.panicWipe);
   const clearUnpinned = useClipStore((s) => s.clearUnpinned);
   const confirmDeletePinned = useClipStore((s) => s.confirmDeletePinned);
+  const confirmPaste = useClipStore((s) => s.confirmPaste);
   const showToast = useClipStore((s) => s.showToast);
 
   // Give the keyboard back to the search box when the dialog closes.
@@ -22,7 +25,7 @@ export function ConfirmDialog() {
 
   if (!kind) return null;
   const isPanic = kind === "panic";
-  const Icon = isPanic ? Flame : Trash2;
+  const Icon = isPanic ? Flame : kind === "dangerous" ? TriangleAlert : Trash2;
   const copy = {
     panic: { title: "panicWipe", text: "panicConfirm", done: "toast.wiped", run: panicWipe },
     clear: { title: "clearHistory", text: "clearConfirm", done: "toast.cleared", run: clearUnpinned },
@@ -31,6 +34,12 @@ export function ConfirmDialog() {
       text: "deletePinnedConfirm",
       done: "toast.deleted",
       run: confirmDeletePinned,
+    },
+    dangerous: {
+      title: "dangerousTitle",
+      text: "dangerousConfirm",
+      done: null,
+      run: confirmPaste,
     },
   }[kind];
   const title = t(copy.title);
@@ -41,10 +50,10 @@ export function ConfirmDialog() {
     setConfirmDialog(null);
     try {
       await running;
-      showToast(t(copy.done));
+      if (copy.done) showToast(t(copy.done));
     } catch (err) {
       // Never claim something was deleted when the backend failed.
-      showToast(`${t("toast.error")} ${String(err)}`);
+      showToast(`${t("toast.error")} ${errorMessage(err)}`);
     }
   };
 
@@ -77,6 +86,14 @@ export function ConfirmDialog() {
         <p className="text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed mb-4">
           {t(copy.text)}
         </p>
+        {kind === "dangerous" && excerpt && (
+          <pre
+            dir="ltr"
+            className="-mt-2 mb-4 max-h-40 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-zinc-100 dark:bg-zinc-900 p-2 text-left font-mono text-[11px] leading-relaxed select-text"
+          >
+            {excerpt}
+          </pre>
+        )}
         <div className="flex justify-end gap-2">
           {/* Cancel has the focus, so a stray Enter never deletes anything. */}
           <button
@@ -90,7 +107,7 @@ export function ConfirmDialog() {
             onClick={confirm}
             className="rounded-lg bg-rose-500 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-300"
           >
-            {title}
+            {kind === "dangerous" ? t("dangerousProceed") : title}
           </button>
         </div>
       </div>

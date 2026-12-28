@@ -1,14 +1,16 @@
 import { useEffect, useState } from "react";
-import { X, RefreshCw, Shield, Sliders, Info, Download } from "lucide-react";
+import { X, RefreshCw, Shield, Sliders, Info, Download, Github, User } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { enable, disable, isEnabled } from "@tauri-apps/plugin-autostart";
 import { useClipStore } from "../store/useClipStore";
+import { errorMessage } from "../utils/errors";
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
 import { AppSettings, UpdateCheckResult } from "../types";
 import { shortcutFromEvent } from "../utils/lockdown";
 import { useAppVersion } from "../utils/version";
+import { BackupSection } from "./BackupSection";
 
 export function SettingsModal() {
   const { t } = useTranslation();
@@ -63,14 +65,20 @@ export function SettingsModal() {
     if (combo) setDraft((d) => ({ ...d, shortcut: combo }));
   };
 
+  const openProjectLink = (target: "source" | "author") => {
+    invoke("open_project_link", { target }).catch((err) => setUpdateError(errorMessage(err)));
+  };
+
   const handleSave = async () => {
-    await saveSettings({
+    const saved = await saveSettings({
       ...draft,
       excluded_apps: excludedText
         .split(/[,،;؛]/)
         .map((a) => a.trim())
         .filter((a) => a.length > 0),
     });
+    // The toast says why; the dialog stays open with what was typed.
+    if (!saved) return;
     // Only touch autostart when the user actually changed it.
     if (initialAutostart !== null && autostart !== initialAutostart) {
       try {
@@ -84,8 +92,8 @@ export function SettingsModal() {
         // "start with Windows" switch was saved when it was not.
         setUpdateError(
           settings.language === "fa"
-            ? `ذخیرهٔ اجرای خودکار ناموفق بود: ${String(err)}`
-            : `Could not save "start with Windows": ${String(err)}`
+            ? `ذخیرهٔ اجرای خودکار ناموفق بود: ${errorMessage(err)}`
+            : `Could not save "start with Windows": ${errorMessage(err)}`
         );
         return;
       }
@@ -101,7 +109,7 @@ export function SettingsModal() {
       const res = await invoke<UpdateCheckResult>("check_for_updates_smart");
       setUpdateResult(res);
     } catch (err) {
-      setUpdateError(String(err));
+      setUpdateError(errorMessage(err));
     } finally {
       setChecking(false);
     }
@@ -114,7 +122,7 @@ export function SettingsModal() {
     try {
       await invoke("download_and_install_update");
     } catch (err) {
-      setUpdateError(String(err));
+      setUpdateError(errorMessage(err));
       setDownloading(false);
       // The pending update was consumed by the failed attempt. Ask the feed
       // again so a second click does not fail with "no update has been checked".
@@ -269,6 +277,10 @@ export function SettingsModal() {
                   <option value={500}>500</option>
                   <option value={1000}>1000</option>
                   <option value={5000}>5000</option>
+                  {/* An imported backup can raise the limit above the presets. */}
+                  {![100, 500, 1000, 5000].includes(draft.max_history) && (
+                    <option value={draft.max_history}>{draft.max_history}</option>
+                  )}
                 </select>
               </div>
             </div>
@@ -305,6 +317,13 @@ export function SettingsModal() {
             </div>
           </section>
 
+          <BackupSection
+            onImported={(maxHistory) =>
+              // Saving the form afterwards must not shrink the raised limit.
+              setDraft((d) => ({ ...d, max_history: maxHistory }))
+            }
+          />
+
           {/* About & Smart Updater */}
           <section className="space-y-3 border-t border-zinc-200 dark:border-zinc-800 pt-3">
             <div className="flex items-center gap-2 font-semibold text-zinc-700 dark:text-zinc-300">
@@ -315,9 +334,6 @@ export function SettingsModal() {
               <div>
                 <p className="font-semibold text-zinc-900 dark:text-zinc-200">
                   ZeroClip v{version}
-                </p>
-                <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                  github.com/Kourosh242/ZeroClip
                 </p>
               </div>
               <button
@@ -385,6 +401,35 @@ export function SettingsModal() {
                 )}
               </div>
             )}
+
+            <div className="overflow-hidden rounded-xl border border-zinc-200 dark:border-zinc-800">
+              <button
+                type="button"
+                onClick={() => openProjectLink("source")}
+                className="flex w-full items-center justify-between gap-2 p-3 text-start hover:bg-zinc-100 dark:hover:bg-zinc-800"
+              >
+                <span className="flex items-center gap-2 font-semibold">
+                  <Github className="h-3.5 w-3.5 text-emerald-500" />
+                  {t("settingsModal.sourceCode")}
+                </span>
+                <span dir="ltr" className="truncate text-[11px] text-zinc-500">
+                  github.com/Kourosh242/ZeroClip
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => openProjectLink("author")}
+                className="flex w-full items-center justify-between gap-2 border-t border-zinc-200 dark:border-zinc-800 p-3 text-start hover:bg-zinc-100 dark:hover:bg-zinc-800"
+              >
+                <span className="flex items-center gap-2 font-semibold">
+                  <User className="h-3.5 w-3.5 text-emerald-500" />
+                  {t("settingsModal.author")}
+                </span>
+                <span dir="ltr" className="truncate text-[11px] text-zinc-500">
+                  github.com/Kourosh242
+                </span>
+              </button>
+            </div>
           </section>
         </div>
 

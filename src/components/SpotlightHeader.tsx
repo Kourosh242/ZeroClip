@@ -1,4 +1,4 @@
-import { Search, Ghost, Settings, Flame, Languages, X } from "lucide-react";
+import { Search, Ghost, Settings, Flame, Languages, X, Eye, EyeOff } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useClipStore } from "../store/useClipStore";
 
@@ -56,6 +56,27 @@ export function SpotlightHeader() {
             }`}
           >
             <Ghost className="h-4 w-4" />
+          </button>
+          <button
+            onMouseDown={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              saveSettings({ ...settings, privacy_blur: !settings.privacy_blur });
+            }}
+            title={t("screenShareMode")}
+            aria-label={t("screenShareMode")}
+            aria-pressed={settings.privacy_blur}
+            className={`rounded-lg p-1.5 transition-colors ${
+              settings.privacy_blur
+                ? "bg-sky-500/20 text-sky-500 dark:text-sky-400"
+                : "text-zinc-500 dark:text-zinc-400 hover:bg-zinc-200 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100"
+            }`}
+          >
+            {settings.privacy_blur ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
           </button>
           <button
             onMouseDown={(e) => {

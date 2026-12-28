@@ -8,8 +8,26 @@
 
 use crate::db::Database;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use tauri::AppHandle;
+
+static OWN_WRITE: Mutex<()> = Mutex::new(());
+
+/// Held by ZeroClip while it writes the clipboard and records the sequence number
+/// to skip. The monitor waits for it, so it never sees a half-recorded write.
+pub fn own_write_lock() -> MutexGuard<'static, ()> {
+    OWN_WRITE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+static CAPTURE: Mutex<()> = Mutex::new(());
+
+/// Held by the monitor from the moment it looks at a new clipboard until the item
+/// is stored. A wipe takes it too, so a copy that is still being processed cannot
+/// reappear in the history afterwards. Take it before `own_write_lock`, and never
+/// on the UI thread: a large image keeps it busy for a while.
+pub fn capture_lock() -> MutexGuard<'static, ()> {
+    CAPTURE.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 #[cfg(windows)]
 pub fn start_clipboard_listener(
@@ -38,6 +56,8 @@ enum Captured {
     Nothing,
     /// The clipboard holds data that is too large to process: do not re-read it.
     TooLarge,
+    /// The clipboard changed while it was read; the next round checks it again.
+    Superseded,
 }
 
 #[cfg(windows)]
@@ -64,15 +84,22 @@ fn run(
         std::thread::sleep(Duration::from_millis(250));
         winclip::track_paste_target(&paste_target);
 
-        let seq = winclip::sequence_number();
-        if seq == last_seq {
+        if winclip::sequence_number() == last_seq {
             continue;
         }
+        let _capture = capture_lock();
+        // Wait for a write of our own to finish. The number and the one to skip
+        // are read under the same lock, so our own write is never half seen.
+        let (seq, own_write) = {
+            let _own = own_write_lock();
+            let seq = winclip::sequence_number();
+            (seq, seq == skip_seq.load(Ordering::Relaxed))
+        };
         // Advance first: content that is skipped (Ghost mode, excluded app, password
         // manager, our own paste) must never be picked up later.
         last_seq = seq;
 
-        if seq == skip_seq.load(Ordering::Relaxed) {
+        if own_write {
             continue;
         }
         if incognito.load(Ordering::Relaxed) {
@@ -83,11 +110,7 @@ fn run(
         }
         let settings = db.get_settings();
         if let Some(owner) = winclip::clipboard_owner_process_name() {
-            if settings
-                .excluded_apps
-                .iter()
-                .any(|ex| ex.trim().eq_ignore_ascii_case(&owner))
-            {
+            if crate::rules::is_excluded_app(&owner, &settings.excluded_apps) {
                 continue;
             }
         }
@@ -100,7 +123,7 @@ fn run(
             None => continue,
         };
 
-        match capture(cb, &db, &settings) {
+        match capture(cb, &db, &settings, seq) {
             Captured::Stored => {
                 retries = 0;
                 let visible = app
@@ -111,6 +134,7 @@ fn run(
                     let _ = app.emit("clipboard-updated", ());
                 }
             }
+            Captured::Superseded => {}
             Captured::TooLarge => {
                 // The data is there, it is simply too big to process. Re-reading it
                 // (up to three more times, which is what a generic retry would do)
@@ -139,6 +163,7 @@ fn capture(
     cb: &mut arboard::Clipboard,
     db: &Database,
     settings: &crate::models::AppSettings,
+    seq: u32,
 ) -> Captured {
     use crate::classifier::classify_text;
     use crate::images;
@@ -146,13 +171,24 @@ fn capture(
     use crate::winclip;
     use chrono::Utc;
 
+    // The privacy checks were made for clipboard number `seq`. Whatever was read
+    // after it changed may be a password that must not be recorded.
+    let changed = || winclip::sequence_number() != seq;
+
     // 1. Files copied in Explorer (CF_HDROP). Windows also puts a thumbnail and
     //    the file name on the clipboard for an image file; the user chose "image
     //    wins", so the file list is only captured when there is no bitmap.
     let file_list = winclip::read_file_list();
 
-    // 2. Text
+    // 2. Text. The size is checked in place first, so an enormous clipboard is
+    //    never copied into this process.
+    if winclip::text_too_large(crate::rules::MAX_TEXT_BYTES) {
+        return Captured::TooLarge;
+    }
     if let Ok(text) = cb.get_text() {
+        if changed() {
+            return Captured::Superseded;
+        }
         if text.len() > crate::rules::MAX_TEXT_BYTES {
             return Captured::TooLarge;
         }
@@ -177,7 +213,13 @@ fn capture(
     }
 
     // 3. Image: hash the raw pixels first, only encode when the image is new.
+    if winclip::image_too_large(images::MAX_RAW_BYTES) {
+        return Captured::TooLarge;
+    }
     if let Ok(img) = cb.get_image() {
+        if changed() {
+            return Captured::Superseded;
+        }
         let (w, h) = (img.width as u32, img.height as u32);
         let mut raw = img.bytes.into_owned();
         if raw.len() > images::MAX_RAW_BYTES {
@@ -205,6 +247,9 @@ fn capture(
 
     // 4. Files (only reached when the clipboard holds no readable bitmap).
     if let Some(files) = file_list {
+        if changed() {
+            return Captured::Superseded;
+        }
         let joined = files.join("\n");
         let meta = serde_json::json!({ "count": files.len() }).to_string();
         return match db.upsert_item(

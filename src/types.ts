@@ -27,6 +27,7 @@ export interface ClipboardItem {
   is_pinned: boolean;
   metadata?: string | null;
   expires_at?: number | null;
+  is_dangerous?: boolean;
   created_at: number;
   updated_at: number;
 }
@@ -40,6 +41,7 @@ export interface AppSettings {
   auto_burn_enabled: boolean;
   auto_burn_seconds: number;
   excluded_apps: string[];
+  privacy_blur: boolean;
 }
 
 export type FilterCategory =
@@ -49,6 +51,8 @@ export type FilterCategory =
   | "bank_card"
   | "code"
   | "link"
+  | "color"
+  | "json_jwt"
   | "image"
   | "files";
 

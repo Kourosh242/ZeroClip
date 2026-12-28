@@ -44,6 +44,30 @@ impl ContentCategory {
     }
 }
 
+/// True when `metadata` flags a text as derived from a secret. The flag lives
+/// next to whatever else the metadata holds (card details, JSON kind, ...).
+pub fn metadata_is_sensitive(metadata: Option<&str>) -> bool {
+    metadata
+        .and_then(|m| serde_json::from_str::<serde_json::Value>(m).ok())
+        .is_some_and(|v| v.get("sensitive") == Some(&serde_json::Value::Bool(true)))
+}
+
+/// A JSON Web Token is a sign-in credential, although it is listed as JSON.
+pub fn metadata_is_jwt(metadata: Option<&str>) -> bool {
+    metadata
+        .and_then(|m| serde_json::from_str::<serde_json::Value>(m).ok())
+        .is_some_and(|v| v.get("kind").and_then(|k| k.as_str()) == Some("jwt"))
+}
+
+/// Adds the secret flag without losing what `metadata` already holds.
+pub fn mark_sensitive(metadata: Option<&str>) -> String {
+    let mut map = metadata
+        .and_then(|m| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(m).ok())
+        .unwrap_or_default();
+    map.insert("sensitive".to_string(), serde_json::Value::Bool(true));
+    serde_json::Value::Object(map).to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BankInfo {
     pub bin: String,
@@ -61,6 +85,9 @@ pub struct ClipboardItem {
     pub content: String,
     pub content_hash: String,
     pub category: ContentCategory,
+    /// The full text looks like a command that could harm the PC.
+    #[serde(default)]
+    pub is_dangerous: bool,
     pub is_pinned: bool,
     pub metadata: Option<String>,
     pub expires_at: Option<i64>,
@@ -84,6 +111,8 @@ pub struct AppSettings {
     pub auto_burn_enabled: bool,
     pub auto_burn_seconds: i64,
     pub excluded_apps: Vec<String>,
+    /// Screen-share mode: sensitive cards are blurred.
+    pub privacy_blur: bool,
 }
 
 impl Default for AppSettings {
@@ -101,6 +130,7 @@ impl Default for AppSettings {
                 "1Password.exe".to_string(),
                 "Bitwarden.exe".to_string(),
             ],
+            privacy_blur: false,
         }
     }
 }

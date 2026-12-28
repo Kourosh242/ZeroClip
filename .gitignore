@@ -7,6 +7,10 @@
 *.msi
 *.pdb
 *.db
+*.db-wal
+*.db-shm
+*.bak
+*.zcbackup
 *.sqlite
 *.sqlite3
 *.log

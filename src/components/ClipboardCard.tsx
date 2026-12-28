@@ -12,11 +12,14 @@ import {
   FileText,
   Files,
   Save,
+  Globe,
+  TriangleAlert,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { BankInfo, ClipboardItem } from "../types";
 import { detectTextDirection, getFontClass } from "../utils/direction";
 import { useClipStore } from "../store/useClipStore";
+import { isSensitiveContent, isWebLink } from "../utils/content";
 
 interface Props {
   item: ClipboardItem;
@@ -47,6 +50,8 @@ function ClipboardCardInner({
   const togglePin = useClipStore((s) => s.togglePin);
   const deleteItem = useClipStore((s) => s.deleteItem);
   const saveImage = useClipStore((s) => s.saveImage);
+  const openLink = useClipStore((s) => s.openLink);
+  const blurred = useClipStore((s) => s.settings.privacy_blur) && isSensitiveContent(item);
 
   const isImage = item.category === "image";
   const isFiles = item.category === "files";
@@ -126,6 +131,14 @@ function ClipboardCardInner({
       <div className="mt-0.5 shrink-0">{renderIcon()}</div>
 
       <div className="min-w-0 flex-1">
+        {item.is_dangerous && (
+          <span className="mb-1 inline-flex items-center gap-1 rounded bg-rose-500/15 px-2 py-0.5 text-[10px] font-semibold text-rose-500">
+            <TriangleAlert className="h-3 w-3" />
+            {t("dangerousBadge")}
+          </span>
+        )}
+        {/* An image blurs only its content below, so that Save stays usable. */}
+        <div className={blurred && !isImage ? "blur-md select-none pointer-events-none" : undefined}>
         {bankInfo ? (
           <div className="flex flex-col gap-1" dir="ltr">
             <div className="flex items-center gap-2">
@@ -145,17 +158,21 @@ function ClipboardCardInner({
           </div>
         ) : isImage ? (
           <div className="flex items-center gap-3">
-            <img
-              src={item.content}
-              alt="Clipboard"
-              draggable={false}
-              className="h-12 w-16 rounded-md object-cover border border-zinc-700"
-            />
-            {imageDims && (
-              <span className="rounded bg-zinc-800 px-2 py-0.5 font-mono text-[11px] text-zinc-300">
-                {imageDims.width} × {imageDims.height}
-              </span>
-            )}
+            <div
+              className={`flex items-center gap-3 ${blurred ? "blur-md select-none pointer-events-none" : ""}`}
+            >
+              <img
+                src={item.content}
+                alt="Clipboard"
+                draggable={false}
+                className="h-12 w-16 rounded-md object-cover border border-zinc-700"
+              />
+              {imageDims && (
+                <span className="rounded bg-zinc-800 px-2 py-0.5 font-mono text-[11px] text-zinc-300">
+                  {imageDims.width} × {imageDims.height}
+                </span>
+              )}
+            </div>
             <button
               onClick={(e) => {
                 e.stopPropagation();
@@ -194,6 +211,7 @@ function ClipboardCardInner({
             {item.content}
           </p>
         )}
+        </div>
       </div>
 
       <div className="flex items-center gap-1 shrink-0">
@@ -204,6 +222,8 @@ function ClipboardCardInner({
         )}
         {!isImage && !isFiles && (
           <button
+            title={t("actions.moreActions")}
+            aria-label={t("actions.moreActions")}
             onClick={(e) => {
               e.stopPropagation();
               onOpenActions(item.id);
@@ -213,7 +233,22 @@ function ClipboardCardInner({
             <Wand2 className="h-3.5 w-3.5" />
           </button>
         )}
+        {item.category === "link" && isWebLink(item.content) && (
+          <button
+            title={t("actions.openLink")}
+            aria-label={t("actions.openLink")}
+            onClick={(e) => {
+              e.stopPropagation();
+              openLink(item.id);
+            }}
+            className="rounded-md p-1 text-zinc-400 opacity-0 group-hover:opacity-100 hover:bg-zinc-700/50 hover:text-blue-400 transition-all"
+          >
+            <Globe className="h-3.5 w-3.5" />
+          </button>
+        )}
         <button
+          title={t(item.is_pinned ? "actions.unpin" : "actions.pin")}
+          aria-label={t(item.is_pinned ? "actions.unpin" : "actions.pin")}
           onClick={(e) => {
             e.stopPropagation();
             togglePin(item.id);
@@ -227,6 +262,8 @@ function ClipboardCardInner({
           <Pin className="h-3.5 w-3.5" />
         </button>
         <button
+          title={t("actions.delete")}
+          aria-label={t("actions.delete")}
           onClick={(e) => {
             e.stopPropagation();
             deleteItem(item.id);

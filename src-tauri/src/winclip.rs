@@ -11,7 +11,9 @@ use std::ptr::null_mut;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GlobalFree, HANDLE, HWND, INVALID_HANDLE_VALUE,
+};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner,
     GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
@@ -114,6 +116,49 @@ pub fn clipboard_excluded_by_format() -> bool {
         }
     }
     false
+}
+
+/// Looks at one clipboard format where it is, without copying it.
+fn peek_format<T>(format: u32, read: impl FnOnce(&[u8]) -> T) -> Option<T> {
+    if unsafe { IsClipboardFormatAvailable(format) } == 0 || !open_clipboard_retry() {
+        return None;
+    }
+    let result = unsafe {
+        let handle = GetClipboardData(format);
+        if handle.is_null() {
+            None
+        } else {
+            let data = GlobalLock(handle) as *const u8;
+            if data.is_null() {
+                None
+            } else {
+                let size = GlobalSize(handle);
+                let out = read(std::slice::from_raw_parts(data, size));
+                GlobalUnlock(handle);
+                Some(out)
+            }
+        }
+    };
+    unsafe { CloseClipboard() };
+    result
+}
+
+pub fn text_too_large(max_utf8: usize) -> bool {
+    const CF_UNICODETEXT: u32 = 13;
+    peek_format(CF_UNICODETEXT, |b| crate::rules::utf16_exceeds(b, max_utf8)).unwrap_or(false)
+}
+
+/// Reads only the dimensions, before the bitmap is copied and decoded.
+pub fn image_too_large(max_rgba: usize) -> bool {
+    const CF_DIB: u32 = 8;
+    const CF_DIBV5: u32 = 17;
+    static PNG: OnceLock<u32> = OnceLock::new();
+    let png = *PNG.get_or_init(|| unsafe { RegisterClipboardFormatW(wide("PNG").as_ptr()) });
+    let bytes = peek_format(png, crate::rules::png_rgba_bytes)
+        .or_else(|| peek_format(CF_DIBV5, crate::rules::dib_rgba_bytes))
+        .or_else(|| peek_format(CF_DIB, crate::rules::dib_rgba_bytes))
+        .flatten();
+    bytes.is_some_and(|n| n > max_rgba as u64)
 }
 
 /// Empties the Windows clipboard history (`Win+V`). Items the user pinned there
@@ -272,19 +317,22 @@ pub fn set_file_list(paths: &[String]) -> Result<(), String> {
         }
         let p = GlobalLock(h);
         if p.is_null() {
+            GlobalFree(h);
             return Err("GlobalLock failed".to_string());
         }
         std::ptr::copy_nonoverlapping(data.as_ptr(), p as *mut u8, data.len());
         GlobalUnlock(h);
 
         if !open_clipboard_retry() {
+            GlobalFree(h);
             return Err("Could not open the clipboard".to_string());
         }
         EmptyClipboard();
-        // On success the system owns `h`. (On failure it is leaked once; negligible.)
+        // On success the system owns `h`; on failure it is still ours.
         let r = SetClipboardData(CF_HDROP, h);
         CloseClipboard();
         if r.is_null() {
+            GlobalFree(h);
             return Err("SetClipboardData(CF_HDROP) failed".to_string());
         }
     }

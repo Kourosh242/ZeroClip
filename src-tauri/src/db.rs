@@ -1,14 +1,19 @@
+use crate::backup::{self, BackupItem};
 use crate::crypto::CryptoManager;
 use crate::classifier;
 use crate::images;
-use crate::models::{AppSettings, ClipboardItem, ContentCategory};
+use crate::models::{
+    mark_sensitive, metadata_is_jwt, metadata_is_sensitive, AppSettings, ClipboardItem, ContentCategory,
+};
 use crate::persian::normalize_for_search;
 use crate::rules;
+use crate::textops;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use chrono::Utc;
 use rusqlite::{params, Connection};
 use std::path::PathBuf;
 use std::sync::{Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 /// Text longer than this is truncated in list responses (the full text is only read
 /// by Rust when it is pasted / transformed).
@@ -38,20 +43,90 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS clipboard_items (
         value TEXT NOT NULL
     );";
 
+/// How long a deleted item can be brought back.
+pub const UNDO_WINDOW: Duration = Duration::from_secs(30);
+
+/// A deleted row, still encrypted. It lives in memory only, so closing the app or
+/// the end of [`UNDO_WINDOW`] removes it for good.
+struct Trashed {
+    id: i64,
+    content: String,
+    hash: String,
+    category: String,
+    pinned: i64,
+    metadata: Option<String>,
+    expires_at: Option<i64>,
+    created_at: i64,
+    updated_at: i64,
+    blob: Option<Vec<u8>>,
+    deadline: Instant,
+}
+
+/// A backup entry that is already validated and encrypted.
+struct ImportRow {
+    content: String,
+    hash: String,
+    category: ContentCategory,
+    metadata: Option<String>,
+    blob: Option<Vec<u8>>,
+    pinned: bool,
+    sensitive: bool,
+    created_at: i64,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TrashStatus {
+    pub count: usize,
+    /// Time left for the most recently deleted item.
+    pub seconds_left: u64,
+    /// Milliseconds until `count` next goes down (the oldest deletion expires).
+    pub next_expiry_ms: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ImportSummary {
+    pub added: usize,
+    /// Already in the history, or not importable.
+    pub skipped: usize,
+    pub max_history: i64,
+}
+
 pub struct Database {
+    trash: Mutex<Vec<Trashed>>,
     conn: Mutex<Connection>,
     crypto: CryptoManager,
     settings: RwLock<AppSettings>,
     /// The oldest rows cannot be decrypted with the current master key.
     history_unreadable: bool,
+    /// A copy of those rows was written before they were removed.
+    unreadable_backed_up: bool,
 }
 
 /// Suffix of the copy taken when the history cannot be decrypted.
 const BACKUP_SUFFIX: &str = ".unreadable.bak";
 
+/// Metadata of a text that was derived from a secret.
+pub const SENSITIVE_MARK: &str = r#"{"sensitive":true}"#;
+
+/// A list row as stored: id, encrypted content, hash, category, pinned, metadata,
+/// expiry, created, updated.
+type StoredRow = (
+    i64,
+    String,
+    String,
+    String,
+    i64,
+    Option<String>,
+    Option<i64>,
+    i64,
+    i64,
+);
+
 /// `updated_at` is stored in seconds. Two items used within the same second would
 /// tie (and the newer row id would win), so the stamp is kept strictly increasing.
-/// The 60 s window stops a wrong system clock from sticking forever.
+/// When the system clock was set back by more than 60 s, stamps that are now in
+/// the future are pulled back to "now": otherwise a new copy would sort below them
+/// and the history limit could delete it at once.
 fn next_stamp(conn: &Connection) -> i64 {
     let now = Utc::now().timestamp();
     let newest: i64 = conn
@@ -61,10 +136,16 @@ fn next_stamp(conn: &Connection) -> i64 {
             |r| r.get(0),
         )
         .unwrap_or(0);
-    if newest >= now && newest - now < 60 {
+    if newest < now {
+        now
+    } else if newest - now < 60 {
         newest + 1
     } else {
-        now
+        let _ = conn.execute(
+            "UPDATE clipboard_items SET updated_at = ?1 WHERE updated_at > ?1",
+            params![now],
+        );
+        now + 1
     }
 }
 
@@ -109,15 +190,23 @@ impl Database {
             .map_err(|e| format!("Failed to initialize tables: {}", e))?;
 
         let mut db = Self {
+            trash: Mutex::new(Vec::new()),
             conn: Mutex::new(conn),
             crypto,
             settings: RwLock::new(AppSettings::default()),
             history_unreadable: false,
+            unreadable_backed_up: false,
         };
         // Before any migration: an old schema drops rows it cannot decrypt.
         db.history_unreadable = db.detect_unreadable_history();
         if db.history_unreadable {
-            db.backup_unreadable_history();
+            db.unreadable_backed_up = db.backup_unreadable_history();
+            // Rows this key cannot open are invisible and, when pinned, could
+            // never be removed. With a copy on disk they can go, so the warning
+            // is shown once instead of at every start.
+            if db.unreadable_backed_up {
+                db.drop_unreadable_rows();
+            }
         }
         let migrated = db.migrate()?;
         let mut loaded = db.load_settings_from_db();
@@ -151,37 +240,76 @@ impl Database {
         !sample.is_empty() && sample.iter().all(|enc| self.crypto.decrypt(enc).is_err())
     }
 
-    fn backup_path(conn: &Connection) -> Option<PathBuf> {
-        conn.path()
-            .filter(|p| !p.is_empty())
-            .map(|p| PathBuf::from(format!("{p}{BACKUP_SUFFIX}")))
+    /// The first copy, then numbered ones: `x.db.unreadable.2.bak`, ...
+    fn backup_paths(conn: &Connection) -> Vec<PathBuf> {
+        let Some(db) = conn.path().filter(|p| !p.is_empty()) else {
+            return Vec::new();
+        };
+        let numbered = BACKUP_SUFFIX.trim_end_matches(".bak");
+        std::iter::once(PathBuf::from(format!("{db}{BACKUP_SUFFIX}")))
+            .chain((2..100).map(|n| PathBuf::from(format!("{db}{numbered}.{n}.bak"))))
+            .collect()
     }
 
-    /// Keeps a copy, so restoring the old key can still recover the history after
-    /// the unreadable rows have been pruned. Never overwrites an earlier copy.
-    fn backup_unreadable_history(&self) {
+    /// Keeps a copy, so restoring the old key can still recover the history.
+    /// Never overwrites an earlier copy. True only when the copy was written.
+    fn backup_unreadable_history(&self) -> bool {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(path) = Self::backup_path(&conn) else {
-            return;
+        let Some(path) = Self::backup_paths(&conn).into_iter().find(|p| !p.exists()) else {
+            return false;
         };
-        if path.exists() {
-            return;
+        let written = conn
+            .execute("VACUUM INTO ?1", params![path.to_string_lossy()])
+            .is_ok();
+        if !written {
+            // A half written file must not pass for a backup.
+            let _ = std::fs::remove_file(&path);
         }
-        let _ = conn.execute("VACUUM INTO ?1", params![path.to_string_lossy()]);
+        written
+    }
+
+    fn drop_unreadable_rows(&self) {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let unreadable: Vec<i64> = {
+            let Ok(mut stmt) = conn.prepare("SELECT id, encrypted_content FROM clipboard_items")
+            else {
+                return;
+            };
+            let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            }) else {
+                return;
+            };
+            rows.filter_map(|r| r.ok())
+                .filter(|(_, enc)| self.crypto.decrypt(enc).is_err())
+                .map(|(id, _)| id)
+                .collect()
+        };
+        for id in unreadable {
+            let _ = conn.execute("DELETE FROM clipboard_items WHERE id = ?1", params![id]);
+        }
     }
 
     pub fn history_unreadable(&self) -> bool {
         self.history_unreadable
     }
 
+    pub fn unreadable_backed_up(&self) -> bool {
+        self.unreadable_backed_up
+    }
+
     /// Panic wipe must not leave a second copy of the history behind.
     pub fn remove_backup(&self) -> Result<(), String> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        match Self::backup_path(&conn) {
-            Some(path) if path.exists() => std::fs::remove_file(path)
-                .map_err(|e| format!("Cannot delete the history backup: {e}")),
-            _ => Ok(()),
+        let mut result = Ok(());
+        for path in Self::backup_paths(&conn) {
+            if path.exists() {
+                if let Err(e) = std::fs::remove_file(path) {
+                    result = Err(format!("Cannot delete the history backup: {e}"));
+                }
+            }
         }
+        result
     }
 
     // ---------------------------------------------------------------- hashing
@@ -418,8 +546,33 @@ impl Database {
         let now = Utc::now().timestamp();
         let hash = self.content_hash(content);
         let encrypted = self.crypto.encrypt(content)?;
-        let enc_meta = self.enc_meta(metadata)?;
+        let settings = self.get_settings();
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Copying the same text again must not strip what marks it as a secret.
+        let mut metadata = metadata.map(str::to_string);
+        let mut expires_at = expires_at;
+        let existing: Option<(Option<String>, Option<i64>, String)> = conn
+            .query_row(
+                "SELECT metadata, expires_at, category FROM clipboard_items WHERE content_hash = ?1",
+                params![hash],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .ok();
+        if let Some((old_meta, old_expiry, old_category)) = existing {
+            if metadata_is_sensitive(self.dec_meta(old_meta).as_deref()) {
+                metadata = Some(mark_sensitive(metadata.as_deref()));
+            }
+            // A burn timer inherited from a secret restarts, as for a code copied
+            // again. A code's own timer follows the current classification.
+            let inherited = old_expiry.is_some()
+                && old_category != ContentCategory::SensitiveOtp.as_str()
+                && *category != ContentCategory::SensitiveOtp;
+            if inherited && expires_at.is_none() && settings.auto_burn_enabled {
+                expires_at = Some(now + settings.auto_burn_seconds);
+            }
+        }
+        let enc_meta = self.enc_meta(metadata.as_deref())?;
 
         let stamp = next_stamp(&conn);
         // The same text can arrive in another form (a copied file list, then its
@@ -499,8 +652,19 @@ impl Database {
         metadata: Option<&str>,
     ) -> Result<(ClipboardItem, bool), String> {
         let hash = self.content_hash(text);
+        // The copy stays out of Windows' clipboard history, like its source.
+        let from_secret = matches!(
+            original.category,
+            ContentCategory::SensitiveOtp | ContentCategory::BankCard
+        ) || original.expires_at.is_some()
+            || metadata_is_sensitive(original.metadata.as_deref())
+            || metadata_is_jwt(original.metadata.as_deref());
         // An existing item is only moved to the top: its pin and expiry stay.
         if self.touch_hash(&hash) {
+            if from_secret {
+                let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+                self.flag_existing(&conn, &hash)?;
+            }
             return Ok((self.get_item_by_hash(&hash)?, true));
         }
         let settings = self.get_settings();
@@ -517,8 +681,28 @@ impl Database {
         } else {
             original.expires_at
         };
+        let marked = from_secret.then(|| mark_sensitive(metadata));
+        let metadata = marked.as_deref().or(metadata);
         self.upsert_item(text, category, metadata, expires_at, settings.max_history)?;
         Ok((self.get_item_by_hash(&hash)?, false))
+    }
+
+    /// Adds the secret flag to a row that already holds this content.
+    fn flag_existing(&self, conn: &Connection, hash: &str) -> Result<(), String> {
+        let stored: Option<String> = conn
+            .query_row(
+                "SELECT metadata FROM clipboard_items WHERE content_hash = ?1",
+                params![hash],
+                |r| r.get(0),
+            )
+            .map_err(sqle)?;
+        let marked = mark_sensitive(self.dec_meta(stored).as_deref());
+        conn.execute(
+            "UPDATE clipboard_items SET metadata = ?1 WHERE content_hash = ?2",
+            params![self.crypto.encrypt(&marked)?, hash],
+        )
+        .map_err(sqle)?;
+        Ok(())
     }
 
     fn get_item_by_hash(&self, hash: &str) -> Result<ClipboardItem, String> {
@@ -581,14 +765,391 @@ impl Database {
         Ok(false)
     }
 
+    /// Removes the item from the database and keeps it in memory for
+    /// [`UNDO_WINDOW`].
     pub fn delete_item(&self, id: i64) -> Result<(), String> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let blob: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT data FROM image_blobs WHERE item_id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .ok();
+        let row = conn
+            .query_row(
+                "SELECT encrypted_content, content_hash, category, is_pinned, metadata, expires_at, created_at, updated_at
+                 FROM clipboard_items WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok(Trashed {
+                        id,
+                        content: r.get(0)?,
+                        hash: r.get(1)?,
+                        category: r.get(2)?,
+                        pinned: r.get(3)?,
+                        metadata: r.get(4)?,
+                        expires_at: r.get(5)?,
+                        created_at: r.get(6)?,
+                        updated_at: r.get(7)?,
+                        blob: None,
+                        deadline: Instant::now() + UNDO_WINDOW,
+                    })
+                },
+            )
+            .ok();
         conn.execute("DELETE FROM image_blobs WHERE item_id = ?1", params![id])
             .map_err(sqle)?;
         conn.execute("DELETE FROM clipboard_items WHERE id = ?1", params![id])
             .map_err(sqle)?;
+        if let Some(mut row) = row {
+            row.blob = blob;
+            self.trash_lock().push(row);
+        }
         self.reclaim_space_if_bloated(&conn);
         Ok(())
+    }
+
+    fn trash_lock(&self) -> std::sync::MutexGuard<'_, Vec<Trashed>> {
+        self.trash.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Forgets deleted items whose undo time is over.
+    pub fn purge_trash(&self) {
+        let now = Instant::now();
+        self.trash_lock().retain(|t| t.deadline > now);
+    }
+
+    pub fn empty_trash(&self) {
+        self.trash_lock().clear();
+    }
+
+    pub fn trash_status(&self) -> TrashStatus {
+        self.purge_trash();
+        let trash = self.trash_lock();
+        let seconds_left = trash.last().map_or(0, |t| {
+            t.deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .div_ceil(1000) as u64
+        });
+        let next_expiry_ms = trash.iter().map(|t| t.deadline).min().map_or(0, |d| {
+            d.saturating_duration_since(Instant::now()).as_millis() as u64
+        });
+        TrashStatus {
+            count: trash.len(),
+            seconds_left,
+            next_expiry_ms,
+        }
+    }
+
+    /// Puts the most recently deleted item back. Returns its id, or None when
+    /// there is nothing left to restore.
+    pub fn restore_deleted(&self) -> Result<Option<i64>, String> {
+        self.purge_trash();
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(t) = self.trash_lock().pop() else {
+            return Ok(None);
+        };
+        let result = Self::restore_row(&mut conn, &t);
+        if result.is_ok() {
+            // Merged into a newer copy of the same text: that one is a secret too.
+            let secret = t.expires_at.is_some()
+                || metadata_is_sensitive(self.dec_meta(t.metadata.clone()).as_deref());
+            if secret {
+                self.flag_existing(&conn, &t.hash)?;
+            }
+        }
+        if result.is_err() {
+            // Keep it, so that undo can be tried again.
+            self.trash_lock().push(t);
+        }
+        result.map(Some)
+    }
+
+    fn restore_row(conn: &mut Connection, t: &Trashed) -> Result<i64, String> {
+        // The same content may have been copied again in the meantime.
+        let existing: Result<i64, _> = conn.query_row(
+            "SELECT id FROM clipboard_items WHERE content_hash = ?1",
+            params![t.hash],
+            |r| r.get(0),
+        );
+        if let Ok(id) = existing {
+            if t.pinned != 0 {
+                conn.execute(
+                    "UPDATE clipboard_items SET is_pinned = 1 WHERE id = ?1",
+                    params![id],
+                )
+                .map_err(sqle)?;
+            }
+            return Ok(id);
+        }
+        // Row and image together, or neither.
+        let tx = conn.transaction().map_err(sqle)?;
+        tx.execute(
+            "INSERT INTO clipboard_items (id, encrypted_content, content_hash, category, is_pinned, metadata, expires_at, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![t.id, t.content, t.hash, t.category, t.pinned, t.metadata, t.expires_at, t.created_at, t.updated_at],
+        )
+        .map_err(sqle)?;
+        if let Some(blob) = &t.blob {
+            tx.execute(
+                "INSERT OR REPLACE INTO image_blobs (item_id, data) VALUES (?1, ?2)",
+                params![t.id, blob],
+            )
+            .map_err(sqle)?;
+        }
+        tx.commit().map_err(sqle)?;
+        Ok(t.id)
+    }
+
+    // ---------------------------------------------------------------- backup
+
+    /// How many codes and passwords `export_items` leaves out, so the user is told.
+    pub fn count_never_exported(&self, pinned_only: bool) -> Result<i64, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(
+            "SELECT COUNT(*) FROM clipboard_items
+             WHERE (?1 = 0 OR is_pinned = 1) AND (expires_at IS NOT NULL OR category = 'sensitive_otp')",
+            params![pinned_only as i64],
+            |r| r.get(0),
+        )
+        .map_err(sqle)
+    }
+
+    /// Items for a backup file, oldest first. One-time codes and anything with a
+    /// burn timer are never written to a file.
+    pub fn export_items(&self, pinned_only: bool) -> Result<Vec<BackupItem>, String> {
+        self.purge_expired(0);
+        let ids: Vec<i64> = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id FROM clipboard_items
+                     WHERE (?1 = 0 OR is_pinned = 1) AND expires_at IS NULL AND category != 'sensitive_otp'
+                     ORDER BY updated_at, id",
+                )
+                .map_err(sqle)?;
+            let rows = stmt
+                .query_map(params![pinned_only as i64], |r| r.get(0))
+                .map_err(sqle)?;
+            rows.filter_map(|r| r.ok()).collect()
+        };
+        let mut out = Vec::new();
+        let mut bytes = 0u64;
+        for id in ids {
+            // Unreadable rows are skipped, as in the list.
+            let Ok(item) = self.get_item_by_id(id) else {
+                continue;
+            };
+            let is_image = item.category == ContentCategory::Image;
+            let image_png = if is_image {
+                let Ok(png) = self.get_image_png(id) else {
+                    continue;
+                };
+                Some(BASE64.encode(png))
+            } else {
+                None
+            };
+            bytes += image_png.as_ref().map_or(item.content.len(), String::len) as u64;
+            if bytes > backup::MAX_FILE_BYTES || out.len() >= backup::MAX_ITEMS {
+                return Err(backup::TOO_LARGE.to_string());
+            }
+            out.push(BackupItem {
+                content: if is_image { String::new() } else { item.content },
+                category: item.category.as_str().to_string(),
+                pinned: item.is_pinned,
+                metadata: item.metadata,
+                created_at: item.created_at,
+                image_png,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Merges a backup into the history. Existing items are never overwritten.
+    ///
+    /// All or nothing: the slow work (decoding, encrypting) happens first without
+    /// the database lock, then every row and the new history limit are written in
+    /// one transaction, so a copy made meanwhile cannot prune a half-done import.
+    pub fn import_items(&self, items: Vec<BackupItem>) -> Result<ImportSummary, String> {
+        let total = items.len();
+        let mut prepared = Vec::with_capacity(total);
+        for item in items {
+            if let Some(row) = self.prepare_import(item)? {
+                prepared.push(row);
+            }
+        }
+
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction().map_err(sqle)?;
+        // One stamp for the whole file: the list is ordered by (updated_at, id),
+        // so the file order (oldest first) is kept. Importing counts as a use, so
+        // auto-delete does not remove old items at once.
+        let stamp = next_stamp(&tx);
+        let mut added = 0;
+        for row in prepared {
+            if self.insert_imported(&tx, row, stamp)? {
+                added += 1;
+            }
+        }
+
+        // Without this the next copy would prune what was just restored.
+        let unpinned: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM clipboard_items WHERE is_pinned = 0",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(sqle)?;
+        let mut settings = self.get_settings();
+        let raised = added > 0 && unpinned > settings.max_history;
+        if raised {
+            settings.max_history = unpinned;
+            settings = sanitize_settings(settings);
+            if unpinned > settings.max_history {
+                // Dropping `tx` rolls everything back.
+                return Err(format!(
+                    "The history cannot hold that many items, nothing was imported: limit {}",
+                    settings.max_history
+                ));
+            }
+            Self::write_settings(&tx, &settings)?;
+        }
+        tx.commit().map_err(sqle)?;
+        drop(conn);
+        if raised {
+            self.cache_settings(settings);
+        }
+        Ok(ImportSummary {
+            added,
+            skipped: total - added,
+            max_history: self.get_settings().max_history,
+        })
+    }
+
+    /// Validates and encrypts one backup entry. None when it is not importable.
+    fn prepare_import(&self, item: BackupItem) -> Result<Option<ImportRow>, String> {
+        let mut image = None;
+        let mut sensitive = false;
+        let (content, hash, category, metadata) = if let Some(b64) = &item.image_png {
+            let Ok(png) = BASE64.decode(b64) else {
+                return Ok(None);
+            };
+            // A small file can decode into gigabytes of pixels: check the header
+            // first, with the same limit the clipboard monitor uses.
+            if !images::fits_in_memory(&png) {
+                return Ok(None);
+            }
+            let Ok((w, h, rgba)) = images::decode_png(&png) else {
+                return Ok(None);
+            };
+            let hash = self.image_hash(w, h, &rgba);
+            let Ok(processed) = images::process_rgba(w, h, rgba) else {
+                return Ok(None);
+            };
+            let meta = serde_json::json!({ "width": w, "height": h }).to_string();
+            image = Some(processed.png);
+            (
+                processed.thumb_data_uri,
+                hash,
+                ContentCategory::Image,
+                Some(meta),
+            )
+        } else {
+            if item.content.trim().is_empty() || item.content.len() > rules::MAX_TEXT_BYTES {
+                return Ok(None);
+            }
+            let (category, mut metadata) = if item.category == "files" {
+                // Pasting must never make Windows contact a server named by the file.
+                let paths: Vec<&str> = item
+                    .content
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                if !paths.iter().all(|p| rules::is_local_drive_path(p)) {
+                    return Ok(None);
+                }
+                let meta = serde_json::json!({ "count": paths.len() }).to_string();
+                (ContentCategory::Files, Some(meta))
+            } else {
+                match classifier::classify_text(&item.content) {
+                    // An earlier version saved this key or password as ordinary
+                    // text: restore it, marked, instead of silently dropping it.
+                    (_, Some(meta)) if meta == classifier::SECRET_META => {
+                        sensitive = true;
+                        (ContentCategory::Text, Some(SENSITIVE_MARK.to_string()))
+                    }
+                    other => other,
+                }
+            };
+            if category == ContentCategory::SensitiveOtp {
+                return Ok(None);
+            }
+            // A text derived from a secret stays one after a restore.
+            if metadata_is_sensitive(item.metadata.as_deref()) {
+                sensitive = true;
+                metadata = Some(mark_sensitive(metadata.as_deref()));
+            }
+            let hash = self.content_hash(&item.content);
+            (item.content, hash, category, metadata)
+        };
+
+        Ok(Some(ImportRow {
+            content: self.crypto.encrypt(&content)?,
+            hash,
+            category,
+            metadata: self.enc_meta(metadata.as_deref())?,
+            blob: match image {
+                Some(png) => Some(self.crypto.encrypt_bytes(&png)?),
+                None => None,
+            },
+            pinned: item.pinned,
+            sensitive,
+            created_at: item.created_at,
+        }))
+    }
+
+    /// True when a new row was added.
+    fn insert_imported(
+        &self,
+        conn: &Connection,
+        row: ImportRow,
+        stamp: i64,
+    ) -> Result<bool, String> {
+        let existing: Result<i64, _> = conn.query_row(
+            "SELECT id FROM clipboard_items WHERE content_hash = ?1",
+            params![row.hash],
+            |r| r.get(0),
+        );
+        if let Ok(id) = existing {
+            if row.pinned {
+                conn.execute(
+                    "UPDATE clipboard_items SET is_pinned = 1 WHERE id = ?1",
+                    params![id],
+                )
+                .map_err(sqle)?;
+            }
+            if row.sensitive {
+                self.flag_existing(conn, &row.hash)?;
+            }
+            return Ok(false);
+        }
+        conn.execute(
+            "INSERT INTO clipboard_items (encrypted_content, content_hash, category, is_pinned, metadata, expires_at, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7)",
+            params![row.content, row.hash, row.category.as_str(), row.pinned as i64, row.metadata, row.created_at, stamp],
+        )
+        .map_err(sqle)?;
+        if let Some(blob) = row.blob {
+            conn.execute(
+                "INSERT OR REPLACE INTO image_blobs (item_id, data) VALUES (?1, ?2)",
+                params![conn.last_insert_rowid(), blob],
+            )
+            .map_err(sqle)?;
+        }
+        Ok(true)
     }
 
     /// Frees the pages a `DELETE` left behind, but only when the file is much
@@ -613,6 +1174,8 @@ impl Database {
 
     /// "Clear history" and panic wipe: everything except pinned items.
     pub fn clear_unpinned(&self) -> Result<(), String> {
+        // Clearing is final: nothing deleted earlier may come back afterwards.
+        self.empty_trash();
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute_batch(
             "DELETE FROM image_blobs WHERE item_id IN (SELECT id FROM clipboard_items WHERE is_pinned = 0);
@@ -656,95 +1219,125 @@ impl Database {
         query: Option<&str>,
         filter: Option<&str>,
     ) -> Result<Vec<ClipboardItem>, String> {
+        self.get_items_including(limit, query, filter, None)
+    }
+
+    /// Like [`Database::get_items`], but reads on past `limit` until `include` (the
+    /// selected item) is in the list, if it matches at all. Only the rows that are
+    /// returned (or searched) are read and decrypted.
+    pub fn get_items_including(
+        &self,
+        limit: usize,
+        query: Option<&str>,
+        filter: Option<&str>,
+        include: Option<i64>,
+    ) -> Result<Vec<ClipboardItem>, String> {
         self.purge_expired(0);
         let q = query
             .map(|s| normalize_for_search(s.trim()))
             .filter(|s| !s.is_empty());
-        // Read all candidate rows in one short pass, then decrypt *without* holding
-        // the SQLite lock: the clipboard monitor needs that lock every 250 ms, and a
-        // search used to hold it for the whole decrypt-by-decrypt walk of the
-        // history (worse on CPUs without AES-NI).
-        //
-        // Images carry a thumbnail data URI in `encrypted_content`; they can never
-        // match a text search, so when a query is present they are skipped by the
-        // category column before any decryption happens.
-        let search = q.clone();
-        let raw: Vec<(i64, String, String, String, i64, Option<String>, Option<i64>, i64, i64)> = {
+
+        let (pinned_only, category_filter) = match filter {
+            None | Some("all") | Some("") => (false, None),
+            Some("pinned") => (true, None),
+            Some(other) => (false, Some(other)),
+        };
+        // Ids only: cheap, and fixes the order for the chunks read below.
+        let ids: Vec<i64> = {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             let mut stmt = conn
                 .prepare(
-                    "SELECT id, encrypted_content, content_hash, category, is_pinned, metadata, expires_at, created_at, updated_at
-                     FROM clipboard_items
+                    "SELECT id FROM clipboard_items
+                     WHERE (?1 = 0 OR is_pinned = 1)
+                       AND (?2 IS NULL OR category = ?2)
+                       AND (?3 = 0 OR category != 'image')
                      ORDER BY is_pinned DESC, updated_at DESC, id DESC",
                 )
                 .map_err(sqle)?;
-            let rows = stmt.query_map([], |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                    row.get(7)?,
-                    row.get(8)?,
-                ))
-            })
-            .map_err(sqle)?;
+            let rows = stmt
+                .query_map(
+                    params![pinned_only as i64, category_filter, q.is_some() as i64],
+                    |r| r.get(0),
+                )
+                .map_err(sqle)?;
             rows.filter_map(|r| r.ok()).collect()
         };
+        let mut wanted = include.filter(|id| ids.contains(id));
 
+        const CHUNK: usize = 100;
         let mut items: Vec<ClipboardItem> = Vec::new();
-        for (id, encrypted, hash, cat_str, pinned, meta, expires, created, updated) in raw {
-            if items.len() >= limit {
-                break;
-            }
-            let category = ContentCategory::parse_category(&cat_str);
-            let is_pinned = pinned != 0;
-            match filter {
-                None | Some("all") | Some("") => {}
-                Some("pinned") => {
-                    if !is_pinned {
+        'chunks: for chunk in ids.chunks(CHUNK) {
+            // The lock is held only while the rows are read, never while they are
+            // decrypted: the clipboard monitor needs it too.
+            let raw: Vec<StoredRow> = {
+                let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT id, encrypted_content, content_hash, category, is_pinned, metadata, expires_at, created_at, updated_at
+                         FROM clipboard_items WHERE id = ?1",
+                    )
+                    .map_err(sqle)?;
+                chunk
+                    .iter()
+                    .filter_map(|id| {
+                        stmt.query_row(params![id], |row| {
+                            Ok((
+                                row.get(0)?,
+                                row.get(1)?,
+                                row.get(2)?,
+                                row.get(3)?,
+                                row.get(4)?,
+                                row.get(5)?,
+                                row.get(6)?,
+                                row.get(7)?,
+                                row.get(8)?,
+                            ))
+                        })
+                        .ok()
+                    })
+                    .collect()
+            };
+
+            for (id, encrypted, hash, cat_str, pinned, meta, expires, created, updated) in raw {
+                if items.len() >= limit && wanted.is_none() {
+                    break 'chunks;
+                }
+                if wanted == Some(id) {
+                    wanted = None;
+                }
+                let category = ContentCategory::parse_category(&cat_str);
+                // Rows that cannot be decrypted are skipped (never shown or pasted as text).
+                let content = match self.crypto.decrypt(&encrypted) {
+                    Ok(c) => c,
+                    Err(_) => continue,
+                };
+                if let Some(q) = &q {
+                    if !normalize_for_search(&content).contains(q.as_str()) {
                         continue;
                     }
                 }
-                Some(other) => {
-                    if category.as_str() != other {
-                        continue;
-                    }
-                }
+                // Judged on the full text, before the preview is cut.
+                let is_dangerous = category != ContentCategory::Image
+                    && category != ContentCategory::Files
+                    && textops::is_dangerous_preview(&content);
+                let content = if category == ContentCategory::Image {
+                    content
+                } else {
+                    truncate_preview(content)
+                };
+                items.push(ClipboardItem {
+                    is_dangerous,
+                    id,
+                    content,
+                    content_hash: hash,
+                    category,
+                    is_pinned: pinned != 0,
+                    metadata: self.dec_meta(meta),
+                    expires_at: expires,
+                    created_at: created,
+                    updated_at: updated,
+                });
             }
-            if search.is_some() && category == ContentCategory::Image {
-                // An image's stored content is a thumbnail data URI, never searchable.
-                continue;
-            }
-            // Rows that cannot be decrypted are skipped (never shown or pasted as text).
-            let content = match self.crypto.decrypt(&encrypted) {
-                Ok(c) => c,
-                Err(_) => continue,
-            };
-            if let Some(q) = &search {
-                if !normalize_for_search(&content).contains(q.as_str()) {
-                    continue;
-                }
-            }
-            let content = if category == ContentCategory::Image {
-                content
-            } else {
-                truncate_preview(content)
-            };
-            items.push(ClipboardItem {
-                id,
-                content,
-                content_hash: hash,
-                category,
-                is_pinned,
-                metadata: self.dec_meta(meta),
-                expires_at: expires,
-                created_at: created,
-                updated_at: updated,
-            });
         }
         Ok(items)
     }
@@ -781,11 +1374,16 @@ impl Database {
             )
             .map_err(|e| format!("Item not found: {}", e))?;
         let content = self.crypto.decrypt(&encrypted)?;
+        let category = ContentCategory::parse_category(&cat_str);
+        let is_dangerous = category != ContentCategory::Image
+            && category != ContentCategory::Files
+            && textops::is_dangerous_command(&content);
         Ok(ClipboardItem {
+            is_dangerous,
             id,
             content,
             content_hash: hash,
-            category: ContentCategory::parse_category(&cat_str),
+            category,
             is_pinned: pinned != 0,
             metadata: self.dec_meta(meta),
             expires_at: expires,
@@ -832,21 +1430,30 @@ impl Database {
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), String> {
         let clean = sanitize_settings(settings.clone());
-        let json = serde_json::to_string(&clean).map_err(|e| e.to_string())?;
         {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            conn.execute(
-                "INSERT INTO settings (key, value) VALUES ('app_settings', ?1)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![json],
-            )
-            .map_err(sqle)?;
+            Self::write_settings(&conn, &clean)?;
         }
-        match self.settings.write() {
-            Ok(mut w) => *w = clean,
-            Err(e) => *e.into_inner() = clean,
-        }
+        self.cache_settings(clean);
         Ok(())
+    }
+
+    fn write_settings(conn: &Connection, settings: &AppSettings) -> Result<(), String> {
+        let json = serde_json::to_string(settings).map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('app_settings', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![json],
+        )
+        .map_err(sqle)?;
+        Ok(())
+    }
+
+    fn cache_settings(&self, settings: AppSettings) {
+        match self.settings.write() {
+            Ok(mut w) => *w = settings,
+            Err(e) => *e.into_inner() = settings,
+        }
     }
 }
 
@@ -1091,6 +1698,62 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_rows_are_backed_up_once_and_then_removed() {
+        let dir = std::env::temp_dir().join(format!("zeroclip-unread-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("zeroclip.db");
+        let open = |key: u8| {
+            Database::with_parts(Connection::open(&path).unwrap(), CryptoManager::from_key([key; 32]))
+                .unwrap()
+        };
+        {
+            let db = open(1);
+            db.upsert_item("pinned", &ContentCategory::Text, None, None, 100).unwrap();
+            let id = db.get_items(10, None, None).unwrap()[0].id;
+            db.toggle_pin(id).unwrap();
+        }
+        {
+            let db = open(2);
+            assert!(db.history_unreadable() && db.unreadable_backed_up());
+            db.upsert_item("new", &ContentCategory::Text, None, None, 100).unwrap();
+        }
+        {
+            let db = open(2);
+            assert!(!db.history_unreadable(), "the warning must not come back");
+            assert_eq!(db.get_items(10, None, None).unwrap().len(), 1);
+        }
+        // A second lost key gets its own copy; a panic wipe removes all of them.
+        let db = open(3);
+        assert!(db.unreadable_backed_up());
+        let second = dir.join("zeroclip.db.unreadable.2.bak");
+        assert!(second.exists());
+        db.remove_backup().unwrap();
+        assert!(!second.exists() && !dir.join(format!("zeroclip.db{BACKUP_SUFFIX}")).exists());
+        drop(db);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_password_in_an_old_backup_is_restored_marked_and_never_burns() {
+        let db = test_db();
+        let item = |content: &str| BackupItem {
+            content: content.to_string(),
+            category: "text".to_string(),
+            pinned: false,
+            metadata: None,
+            created_at: 1,
+            image_png: None,
+        };
+        db.import_items(vec![item("password: Ab12cd34"), item("482915")])
+            .unwrap();
+        let items = db.get_items(10, None, None).unwrap();
+        assert_eq!(items.len(), 1, "a one-time code is still not imported");
+        assert_eq!(items[0].category, ContentCategory::Text);
+        assert_eq!(items[0].expires_at, None);
+        assert!(metadata_is_sensitive(items[0].metadata.as_deref()));
+    }
+
+    #[test]
     fn settings_are_sanitized() {
         let db = test_db();
         let mut s = AppSettings::default();
@@ -1100,5 +1763,390 @@ mod tests {
         let got = db.get_settings();
         assert_eq!(got.auto_burn_seconds, 5);
         assert_eq!(got.max_history, 50);
+    }
+
+    #[test]
+    fn delete_can_be_undone_once() {
+        let db = test_db();
+        db.upsert_item("keep me", &ContentCategory::Text, None, None, 100)
+            .unwrap();
+        let id = db.get_items(10, None, None).unwrap()[0].id;
+        db.delete_item(id).unwrap();
+        assert!(db.get_items(10, None, None).unwrap().is_empty());
+        assert_eq!(db.trash_status().count, 1);
+        assert_eq!(db.restore_deleted().unwrap(), Some(id));
+        assert_eq!(db.get_items(10, None, None).unwrap()[0].content, "keep me");
+        assert_eq!(db.restore_deleted().unwrap(), None);
+    }
+
+    #[test]
+    fn undo_time_runs_out_and_clearing_is_final() {
+        let db = test_db();
+        for text in ["one", "two"] {
+            db.upsert_item(text, &ContentCategory::Text, None, None, 100)
+                .unwrap();
+        }
+        let ids: Vec<i64> = db.get_items(10, None, None).unwrap().iter().map(|i| i.id).collect();
+        db.delete_item(ids[0]).unwrap();
+        db.trash_lock()[0].deadline = Instant::now();
+        assert_eq!(db.restore_deleted().unwrap(), None);
+        db.delete_item(ids[1]).unwrap();
+        db.clear_unpinned().unwrap();
+        assert_eq!(db.trash_status().count, 0);
+    }
+
+    #[test]
+    fn backup_moves_history_to_another_key() {
+        let source = test_db();
+        source
+            .upsert_item("pinned text", &ContentCategory::Text, None, None, 100)
+            .unwrap();
+        source
+            .upsert_item("123456", &ContentCategory::SensitiveOtp, None, Some(Utc::now().timestamp() + 60), 100)
+            .unwrap();
+        source
+            .upsert_item("https://example.com", &ContentCategory::Link, None, None, 100)
+            .unwrap();
+        let pinned = source.get_items(10, Some("pinned"), None).unwrap()[0].id;
+        source.toggle_pin(pinned).unwrap();
+        assert_eq!(source.export_items(true).unwrap().len(), 1);
+        let all = source.export_items(false).unwrap();
+        assert_eq!(all.len(), 2, "one-time codes are never exported");
+
+        let conn = Connection::open_in_memory().unwrap();
+        let target = Database::with_parts(conn, CryptoManager::from_key([1u8; 32])).unwrap();
+        let first = target.import_items(all.clone()).unwrap();
+        assert_eq!((first.added, first.skipped), (2, 0));
+        let second = target.import_items(all).unwrap();
+        assert_eq!((second.added, second.skipped), (0, 2));
+        let items = target.get_items(10, None, None).unwrap();
+        assert!(items.iter().any(|i| i.is_pinned && i.content == "pinned text"));
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    fn db() -> Database {
+        let conn = Connection::open_in_memory().unwrap();
+        Database::with_parts(conn, CryptoManager::from_key([9u8; 32])).unwrap()
+    }
+
+    fn item(content: &str, category: &str) -> BackupItem {
+        BackupItem {
+            content: content.into(),
+            category: category.into(),
+            pinned: false,
+            metadata: None,
+            created_at: 1,
+            image_png: None,
+        }
+    }
+
+    fn texts(prefix: &str, n: usize) -> Vec<BackupItem> {
+        (0..n)
+            .map(|i| item(&format!("{prefix} {i:03}"), "text"))
+            .collect()
+    }
+
+    fn copy(db: &Database, text: &str) {
+        let max = db.get_settings().max_history;
+        db.upsert_item(text, &ContentCategory::Text, None, None, max)
+            .unwrap();
+    }
+
+    fn all(db: &Database) -> Vec<String> {
+        let items = db.get_items(1000, None, None).unwrap();
+        items.into_iter().map(|i| i.content).collect()
+    }
+
+    fn set_max(db: &Database, max: i64) {
+        let mut s = db.get_settings();
+        s.max_history = max;
+        db.save_settings(&s).unwrap();
+    }
+
+    #[test]
+    fn a_large_import_keeps_the_file_order() {
+        let db = db();
+        db.import_items(texts("item", 200)).unwrap();
+        let list = all(&db);
+        assert_eq!(list.first().unwrap(), "item 199");
+        assert_eq!(list.last().unwrap(), "item 000");
+        copy(&db, "newer");
+        assert_eq!(all(&db).first().unwrap(), "newer");
+    }
+
+    #[test]
+    fn a_copy_after_an_import_prunes_nothing() {
+        let db = db();
+        set_max(&db, 50);
+        for i in 0..50 {
+            copy(&db, &format!("old {i}"));
+        }
+        db.import_items(texts("imp", 40)).unwrap();
+        copy(&db, "one more");
+        let list = all(&db);
+        assert!(list.iter().filter(|c| c.starts_with("old")).count() >= 49);
+        assert_eq!(list.iter().filter(|c| c.starts_with("imp")).count(), 40);
+    }
+
+    #[test]
+    fn a_failed_import_changes_nothing() {
+        let db = db();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER boom BEFORE INSERT ON clipboard_items
+                 WHEN (SELECT COUNT(*) FROM clipboard_items) >= 5
+                 BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+            )
+            .unwrap();
+        assert!(db.import_items(texts("x", 10)).is_err());
+        assert!(all(&db).is_empty());
+    }
+
+    #[test]
+    fn imported_file_lists_must_be_local() {
+        let db = db();
+        let r = db
+            .import_items(vec![
+                item(r"\\attacker.example\share\photo.jpg", "files"),
+                item("C:\\ok.txt\n\\\\?\\UNC\\host\\x", "files"),
+                item(r"D:\pictures\photo.jpg", "files"),
+            ])
+            .unwrap();
+        assert_eq!((r.added, r.skipped), (1, 2));
+        assert_eq!(all(&db), [r"D:\pictures\photo.jpg"]);
+    }
+
+    #[test]
+    fn an_oversized_picture_is_not_imported() {
+        let db = db();
+        let mut png = Vec::new();
+        image::GrayImage::new(6000, 6000)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let mut big = item("", "image");
+        big.image_png = Some(BASE64.encode(&png));
+        let r = db.import_items(vec![big]).unwrap();
+        assert_eq!((r.added, r.skipped), (0, 1));
+    }
+
+    #[test]
+    fn text_derived_from_a_card_stays_marked() {
+        let db = db();
+        db.upsert_item(
+            "6037991234567890",
+            &ContentCategory::BankCard,
+            None,
+            None,
+            100,
+        )
+        .unwrap();
+        let card = db.get_items(1, None, None).unwrap().remove(0);
+        let (first, _) = db
+            .add_transformed(&card, "NjAzNw==", &ContentCategory::Text, None)
+            .unwrap();
+        assert_eq!(first.metadata.as_deref(), Some(SENSITIVE_MARK));
+        let (second, _) = db
+            .add_transformed(&first, "again", &ContentCategory::Text, None)
+            .unwrap();
+        assert_eq!(second.metadata.as_deref(), Some(SENSITIVE_MARK));
+    }
+
+    #[test]
+    fn a_failed_undo_can_be_retried() {
+        let db = db();
+        copy(&db, "keep me");
+        let id = db.get_items(1, None, None).unwrap()[0].id;
+        db.delete_item(id).unwrap();
+        let run = |sql: &str| db.conn.lock().unwrap().execute_batch(sql).unwrap();
+        run("CREATE TRIGGER boom BEFORE INSERT ON clipboard_items
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END;");
+        assert!(db.restore_deleted().is_err());
+        run("DROP TRIGGER boom;");
+        assert_eq!(db.restore_deleted().unwrap(), Some(id));
+        assert_eq!(all(&db), ["keep me"]);
+    }
+
+    #[test]
+    fn an_import_the_history_cannot_hold_changes_nothing() {
+        let db = db();
+        copy(&db, "mine");
+        let before = db.get_settings().max_history;
+        assert!(db.import_items(texts("n", 20_000)).is_err());
+        assert_eq!(all(&db), ["mine"]);
+        assert_eq!(db.get_settings().max_history, before);
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+    use crate::models::metadata_is_sensitive;
+
+    fn db() -> Database {
+        let conn = Connection::open_in_memory().unwrap();
+        Database::with_parts(conn, CryptoManager::from_key([9u8; 32])).unwrap()
+    }
+
+    fn add(db: &Database, text: &str) {
+        db.upsert_item(text, &ContentCategory::Text, None, None, 1000)
+            .unwrap();
+    }
+
+    fn derived_secret(db: &Database) -> ClipboardItem {
+        let burn = Utc::now().timestamp() + 30;
+        db.upsert_item(
+            "123456",
+            &ContentCategory::SensitiveOtp,
+            None,
+            Some(burn),
+            100,
+        )
+        .unwrap();
+        let otp = db.get_items(10, None, None).unwrap().remove(0);
+        db.add_transformed(&otp, "MTIzNDU2", &ContentCategory::Text, None)
+            .unwrap()
+            .0
+    }
+
+    #[test]
+    fn copying_a_derived_secret_again_keeps_its_mark_and_timer() {
+        let db = db();
+        let derived = derived_secret(&db);
+        add(&db, "MTIzNDU2");
+        let again = db.get_item_by_id(derived.id).unwrap();
+        assert!(metadata_is_sensitive(again.metadata.as_deref()));
+        assert!(again.expires_at.is_some());
+    }
+
+    #[test]
+    fn a_backup_restore_keeps_the_secret_mark() {
+        let source = db();
+        let mark = mark_sensitive(None);
+        source
+            .upsert_item("NjAzNw==", &ContentCategory::Text, Some(&mark), None, 100)
+            .unwrap();
+        let items = source.export_items(false).unwrap();
+        let target = db();
+        target.import_items(items.clone()).unwrap();
+        let restored = target.get_items(10, None, None).unwrap().remove(0);
+        assert!(metadata_is_sensitive(restored.metadata.as_deref()));
+        // Also when the same text is already there without the mark.
+        let other = db();
+        add(&other, "NjAzNw==");
+        other.import_items(items).unwrap();
+        let merged = other.get_items(10, None, None).unwrap().remove(0);
+        assert!(metadata_is_sensitive(merged.metadata.as_deref()));
+    }
+
+    #[test]
+    fn a_clock_set_back_does_not_prune_the_new_copy() {
+        let db = db();
+        add(&db, "old one");
+        add(&db, "old two");
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE clipboard_items SET updated_at = updated_at + 86400",
+                [],
+            )
+            .unwrap();
+        }
+        db.upsert_item("new", &ContentCategory::Text, None, None, 2)
+            .unwrap();
+        let items = db.get_items(10, None, None).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].content, "new");
+    }
+
+    #[test]
+    fn the_list_is_paged_but_keeps_the_selected_item() {
+        let db = db();
+        for i in 0..250 {
+            add(&db, &format!("item {i}"));
+        }
+        let page = db.get_items(50, None, None).unwrap();
+        assert_eq!(page.len(), 50);
+        assert_eq!(page[0].content, "item 249");
+        let oldest = db.get_items(1000, None, None).unwrap().pop().unwrap();
+        let with_selected = db
+            .get_items_including(50, None, None, Some(oldest.id))
+            .unwrap();
+        assert_eq!(with_selected.len(), 250);
+        // An id that no longer exists does not load everything.
+        let missing = db.get_items_including(50, None, None, Some(-1)).unwrap();
+        assert_eq!(missing.len(), 50);
+        // Search and filters still look through the whole history.
+        assert_eq!(db.get_items(50, Some("item 0"), None).unwrap().len(), 1);
+        assert_eq!(db.get_items(50, None, Some("text")).unwrap().len(), 50);
+        assert!(db.get_items(50, None, Some("pinned")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_trash_reports_when_its_count_changes_next() {
+        let db = db();
+        add(&db, "a");
+        let id = db.get_items(1, None, None).unwrap()[0].id;
+        db.delete_item(id).unwrap();
+        let status = db.trash_status();
+        assert_eq!(status.count, 1);
+        assert!(status.next_expiry_ms > 0);
+        assert!(status.next_expiry_ms <= status.seconds_left * 1000);
+    }
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+    use crate::crypto::CryptoManager;
+
+    fn db() -> Database {
+        Database::with_parts(
+            Connection::open_in_memory().unwrap(),
+            CryptoManager::from_key([9u8; 32]),
+        )
+        .unwrap()
+    }
+
+    fn add(db: &Database, text: &str, category: ContentCategory, metadata: Option<&str>) {
+        db.upsert_item(text, &category, metadata, None, 100).unwrap();
+    }
+
+    #[test]
+    fn undo_onto_a_newer_copy_keeps_the_secret_flag() {
+        let db = db();
+        add(&db, "derived", ContentCategory::Text, Some(SENSITIVE_MARK));
+        let id = db.get_items(1, None, None).unwrap()[0].id;
+        db.delete_item(id).unwrap();
+        add(&db, "derived", ContentCategory::Text, None);
+        db.restore_deleted().unwrap();
+        let item = &db.get_items(1, None, None).unwrap()[0];
+        assert!(metadata_is_sensitive(item.metadata.as_deref()));
+    }
+
+    #[test]
+    fn left_out_secrets_are_counted() {
+        let db = db();
+        add(&db, "a-code", ContentCategory::SensitiveOtp, None);
+        add(&db, "hello", ContentCategory::Text, None);
+        assert_eq!(db.count_never_exported(false).unwrap(), 1);
+        assert_eq!(db.count_never_exported(true).unwrap(), 0);
+        assert_eq!(db.export_items(false).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_text_made_from_a_jwt_is_flagged() {
+        let db = db();
+        add(&db, "token", ContentCategory::JsonJwt, Some(r#"{"kind":"jwt"}"#));
+        let original = db.get_items(1, None, None).unwrap()[0].clone();
+        let (item, _) = db
+            .add_transformed(&original, "claims", &ContentCategory::Text, None)
+            .unwrap();
+        assert!(metadata_is_sensitive(item.metadata.as_deref()));
     }
 }
